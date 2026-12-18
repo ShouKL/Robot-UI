@@ -2,6 +2,28 @@
 .vs/
 bin/
 bin-int/
+.dsh-tmp/
+
+# 原生插件构建产物与冒烟测试输出
+plugins/tests/bin/
+plugins/*/Debug/
+plugins/*/Release/
+plugins/*/Dist/
+tools/rov_simulator/obj/
+tools/rov_simulator/imgui.ini
+*.ruiplug
+*.obj
+*.exp
+*.pdb
+*.ilk
+*.ipdb
+*.iobj
+
+# 运行时缓存、录制和截图（每台机器不同）
+plugins/window_state.txt
+plugins/data/screenshots/
+asset/file/*/.cache/
+asset/file/*/screenshots/
 
 # Files
 *.vcxproj

@@ -1,0 +1,5 @@
+video:
+  nodes:
+    - {id: 1, type: stream, stream: Stream1, x: 249, y: 148}
+  links:
+    []

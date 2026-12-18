@@ -1,0 +1,74 @@
+comm:
+  link:
+    transport: udp
+    host: 127.0.0.1
+    remote_port: 2200
+    local_port: 0
+    send_freq_hz: 100
+    retry_count: 3
+    connect_retry: 3
+    send_retry: 1
+  serial:
+    com_port: ""
+    baud_rate: 115200
+    data_bits: 3
+    stop_bits: 0
+    parity: 0
+
+type: mavlink
+mavlink:
+  auto_peer: true
+  sysid: 255
+  compid: 190
+  send_heartbeat: true
+
+read:
+  - {message: HEARTBEAT, field: base_mode, group: heartbeat, name: armed, bit: 7}
+  - {message: HEARTBEAT, field: type, group: heartbeat}
+  - {message: HEARTBEAT, field: autopilot, group: heartbeat}
+  - {message: HEARTBEAT, field: base_mode, group: heartbeat}
+  - {message: HEARTBEAT, field: custom_mode, group: heartbeat}
+  - {message: HEARTBEAT, field: system_status, group: heartbeat}
+  - {message: ATTITUDE, field: roll, group: attitude, name: roll_deg, scale: 57.29577951308232}
+  - {message: ATTITUDE, field: pitch, group: attitude, name: pitch_deg, scale: 57.29577951308232}
+  - {message: ATTITUDE, field: yaw, group: attitude, name: yaw_deg, scale: 57.29577951308232}
+  - {message: GLOBAL_POSITION_INT, field: lat, group: position, name: lat_deg, scale: 1e-07}
+  - {message: GLOBAL_POSITION_INT, field: lon, group: position, name: lon_deg, scale: 1e-07}
+  - {message: GLOBAL_POSITION_INT, field: alt, group: position, name: alt_m, scale: 0.001}
+  - {message: GLOBAL_POSITION_INT, field: relative_alt, group: position, name: relative_alt_m, scale: 0.001}
+  - {message: GLOBAL_POSITION_INT, field: vx, group: position, name: vx_mps, scale: 0.01}
+  - {message: GLOBAL_POSITION_INT, field: vy, group: position, name: vy_mps, scale: 0.01}
+  - {message: GLOBAL_POSITION_INT, field: vz, group: position, name: vz_mps, scale: 0.01}
+  - {message: GLOBAL_POSITION_INT, field: hdg, group: position, name: hdg_deg, scale: 0.01}
+  - {message: VFR_HUD, field: groundspeed, group: speed, name: ground_mps}
+  - {message: VFR_HUD, field: airspeed, group: speed, name: airspeed_mps}
+  - {message: VFR_HUD, field: climb, group: speed, name: climb_mps}
+  - {message: VFR_HUD, field: alt, group: speed, name: alt_m}
+  - {message: VFR_HUD, field: heading, group: speed, name: heading_deg}
+  - {message: VFR_HUD, field: throttle, group: speed, name: throttle_pct}
+  - {message: BATTERY_STATUS, field: current_battery, group: battery, name: current_a, scale: 0.01}
+  - {message: BATTERY_STATUS, field: temperature, group: battery, name: temperature_c, scale: 0.01}
+  - {message: BATTERY_STATUS, field: battery_remaining, group: battery, name: status_remaining_pct}
+  - {message: SYS_STATUS, field: load, group: system, name: load_pct, scale: 0.1}
+  - {message: SYS_STATUS, field: voltage_battery, group: system, name: voltage_v, scale: 0.001}
+  - {message: SYS_STATUS, field: battery_remaining, group: system, name: remaining_pct}
+  - {message: SYS_STATUS, field: current_battery, group: system, name: current_a, scale: 0.01}
+  - {message: GPS_RAW_INT, field: satellites_visible, group: gps, name: satellites}
+  - {message: GPS_RAW_INT, field: fix_type, group: gps}
+  - {message: GPS_RAW_INT, field: lat, group: gps, name: lat_deg, scale: 1e-07}
+  - {message: GPS_RAW_INT, field: lon, group: gps, name: lon_deg, scale: 1e-07}
+  - {message: GPS_RAW_INT, field: alt, group: gps, name: alt_m, scale: 0.001}
+  - {message: GPS_RAW_INT, field: vel, group: gps, name: vel_mps, scale: 0.01}
+  - {message: GPS_RAW_INT, field: cog, group: gps, name: cog_deg, scale: 0.01}
+  - {message: LOCAL_POSITION_NED, field: x, group: local, name: x_m}
+  - {message: LOCAL_POSITION_NED, field: y, group: local, name: y_m}
+  - {message: LOCAL_POSITION_NED, field: z, group: local, name: z_m}
+  - {message: LOCAL_POSITION_NED, field: vx, group: local, name: vx_mps}
+  - {message: LOCAL_POSITION_NED, field: vy, group: local, name: vy_mps}
+  - {message: LOCAL_POSITION_NED, field: vz, group: local, name: vz_mps}
+  - {message: STATUSTEXT, field: severity, group: status}
+  - {message: STATUSTEXT, field: text, group: status}
+writable:
+  - {name: arm, command: MAV_CMD_COMPONENT_ARM_DISARM, field: param1}
+  - {name: takeoff, command: MAV_CMD_NAV_TAKEOFF, field: param7}
+  - {name: param_set, message: PARAM_SET, field: param_value, fixed: {param_id: SYSID_MYGCS, param_type: 9}}

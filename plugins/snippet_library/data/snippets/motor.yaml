@@ -1,0 +1,4 @@
+- { name: "motors[{i}].id",       type: u8 }
+- { name: "motors[{i}].throttle", type: f32, range: [-1, 1] }
+- { name: "motors[{i}].pwm_min",  type: u16, unit: us, const: 2600 }
+- { name: "motors[{i}].pwm_max",  type: u16, unit: us, const: 3400 }

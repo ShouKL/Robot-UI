@@ -1,0 +1,7 @@
+project:
+  name: C2
+  format: 5
+  logic: Logic1.logic
+  video: Video1.video
+  protocols: [Protocol1.protocol]
+  streams: [Stream1.stream]

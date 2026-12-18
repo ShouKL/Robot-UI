@@ -1,0 +1,97 @@
+bind_host: 127.0.0.1
+port: 2200
+stream_port: 8080
+rtsp_port: 8554
+transport: udp
+tcp_split: false
+physics_hz: 500
+rx_hz: 100
+headless: false
+width: 1280
+height: 800
+title: ROV Simulator
+density: -1
+viscosity: -1
+buoyancy:
+  factor: 0.996
+  center: [-0.009, -0.009, 0.50, -0.0089999999999999993, -0.0089999999999999993, 0.5]
+velocity_control: false
+max_linear_speed: 0.3
+max_angular_speed: 0.5
+velocity_gain: 3000
+angular_gain: 200
+commands:
+  - from: Motion.X
+    to: {kind: body_wrench, body: robot, component: fy}
+    scale: -1000
+    clamp_min: -2000
+    clamp_max: 2000
+    tau: 0.15
+  - from: Motion.Y
+    to: {kind: body_wrench, body: robot, component: fx}
+    scale: 1000
+    clamp_min: -2000
+    clamp_max: 2000
+    tau: 0.15
+  - from: Motion.Z
+    to: {kind: body_wrench, body: robot, component: fz}
+    scale: -1000
+    clamp_min: -2000
+    clamp_max: 2000
+    tau: 0.15
+  - from: Motion.RX
+    to: {kind: body_wrench, body: robot, component: ty}
+    scale: 90
+    clamp_min: -300
+    clamp_max: 300
+    tau: 0.15
+  - from: Motion.RY
+    to: {kind: body_wrench, body: robot, component: tx}
+    scale: 90
+    clamp_min: -300
+    clamp_max: 300
+    tau: 0.15
+  - from: Motion.RZ
+    to: {kind: body_wrench, body: robot, component: tz}
+    scale: -90
+    clamp_min: -300
+    clamp_max: 300
+    tau: 0.15
+  - from: Motion.Angle
+    to: {kind: actuator, actuator: zhuaziyou_motor}
+    scale: 1
+    clamp_min: -0.78
+    clamp_max: 0.85
+sensors:
+  - from: {kind: body, body: robot, source: position, component: z}
+    to: Sensor.Depth
+    scale: -1
+    offset: 0.7
+  - from: {kind: constant, value: 18.0}
+    to: Sensor.Temperature
+tuning:
+  lin_scale: 1.5
+  rot_scale: 3
+  level_kp: 944
+  level_kd: 323
+  yaw_damp: 69
+  trim_fx: -0.064999997615814209
+  trim_fy: -0.0030000000260770321
+  prop_speed: 90
+  cl_att_kd: [0, 0, 0]
+  cl_att_ki: [0, 0, 0]
+  cl_pos_kd: [0, 0, 0]
+  cl_pos_ki: [0, 0, 0]
+  cl_pos_kp: [1, 1, 1]
+  cl_vel_kp: [800, 800, 800]
+  cl_vel_ki: [100, 100, 100]
+  cl_vel_kd: [30, 30, 30]
+  cl_att_kp: [2, 2, 2]
+  cl_rate_kp: [80, 80, 80]
+  cl_rate_ki: [80, 80, 80]
+  cl_rate_kd: [2, 2, 2]
+model: asset/Robot/scene.xml
+
+
+
+

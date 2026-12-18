@@ -1,0 +1,2 @@
+- { name: "servo[0].angle", type: f32, range: [0, 180], unit: deg }
+- { name: "servo[0].speed", type: f32, const: 100 }

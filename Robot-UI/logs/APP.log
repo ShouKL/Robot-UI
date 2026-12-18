@@ -1,62 +1,224 @@
-[23:32:42] [info] APP: [APP] Robot UI application created
-[23:32:42] [info] APP: [APP] Robot UI initializing...
-[23:32:42] [info] APP: [COMP] Item added: Item_1 (id=1)
-[23:32:42] [info] APP: [GAMEPAD] Item added: Item_1 (id=1)
-[23:32:42] [info] APP: [GSTREAMER] Initializing GStreamer...
-[23:32:42] [info] APP: [GSTREAMER] Calling gst_init_check...
-[23:32:42] [info] APP: [GSTREAMER] GStreamer initialized successfully
-[23:32:42] [info] APP: [COMM] component added: Item_1 (id=1)
-[23:32:42] [info] APP: [APP] RobotSettingPanel created
-[23:32:42] [info] APP: [ROBOT_STATUS] RobotStatus created (multi-connection mode, with headless graph evaluator)
-[23:32:42] [info] APP: [MONITOR_WALL] MonitorWall created
-[23:32:42] [info] APP: [PLUGIN] Plugin directory: C:\Users\29164\Desktop\Robot-UI\Robot-UI-master\plugins
-[23:32:42] [info] APP: [PLUGIN] Python: python.exe
-[23:32:42] [info] APP: [PLUGIN] Ready
-[23:32:42] [info] APP: [ROBOT_STATUS] Selected item set to: Item_1
-[23:32:42] [info] APP: [ROBOT_STATUS] No graph for item 'Item_1' + gamepad 'Item_1', cleared
-[23:32:42] [info] APP: [ROBOT_STATUS] Active gamepad set to: Item_1
-[23:32:42] [info] APP: [PLUGIN] Loaded: counting
-[23:32:42] [info] APP: [PLUGIN] Loaded: explorer
-[23:32:42] [info] APP: [PLUGIN] Loaded: hellocpp
-[23:32:42] [info] APP: [PLUGIN] Loaded: statemonitor
-[23:32:42] [info] APP: [PLUGIN] Scan: 4 plugins
-[23:32:42] [info] APP: [PLUGIN] Scan done: 4 plugins
-[23:32:42] [info] APP: [APP] Plugin system initialized
-[23:32:42] [info] APP: [APP] ImPlot context created
-[23:32:42] [info] APP: [COMM] Loaded 2 comm configs
-[23:32:42] [info] APP: [APP] Kernel loaded: C:\Users\29164\Desktop\Robot-UI\Robot-UI-master\bin\Dist-windows-x86_64\Robot-UI\..\..\..\asset\file\default.kernel
-[23:32:42] [info] APP: [APP] Loading component: C:\Users\29164\Desktop\Robot-UI\Robot-UI-2.0.0-windows-x86_64\asset\file\beyond.rbt
-[23:32:42] [info] APP: [component] Loading component: C:\Users\29164\Desktop\Robot-UI\Robot-UI-2.0.0-windows-x86_64\asset\file\beyond.rbt
-[23:32:42] [info] APP: [APP] Robot config loaded: C:\Users\29164\Desktop\Robot-UI\Robot-UI-2.0.0-windows-x86_64\asset\file\beyond.rbt
-[23:32:42] [info] APP: [COMM] Loaded 2 comm configs
-[23:32:42] [info] APP: [ROBOT_STATUS] Selected item set to: Cemera
-[23:32:42] [info] APP: [ROBOT_STATUS] No graph for item 'Cemera' + gamepad 'XBOX', cleared
-[23:32:42] [info] APP: [ROBOT_STATUS] Active gamepad set to: XBOX
-[23:32:42] [info] APP: [APP] Gamepad thread started
-[23:32:42] [info] APP: [APP] Robot UI initialized successfully
-[23:32:42] [info] APP: [GAMEPAD] Gamepad routine started
-[23:32:42] [info] APP: [CONFIG] Saved BASE: ls=0, ng=0
-[23:32:42] [info] APP: [CONFIG] RobotSetting editing started
-[23:32:43] [info] APP: [ROBOT_STATUS] Synced graph from active NodeGraph #0 (ROV-XBOX)
-[23:32:43] [info] APP: [PLUGIN] All dependencies already installed
-[23:32:43] [info] APP: [PLUGIN] Plugin 'counting' loaded
-[23:32:43] [info] APP: [PLUGIN] [init] Checking model files...
-[23:32:43] [info] APP: [PLUGIN] [loading_models] Loading YOLO models...
-[23:32:43] [info] APP: [PLUGIN] Plugin 'statemonitor' loaded
-[23:32:43] [info] APP: [PLUGIN] Plugin 'explorer' loaded
-[23:32:43] [info] APP: [ROBOT_STATUS] Selected item set to: ROV
-[23:32:43] [info] APP: [ROBOT_STATUS] Derived ActiveMode 'ROV' from NodeGraph #0
-[23:32:43] [info] APP: [ROBOT_STATUS] Active gamepad set to: XBOX
-[23:32:43] [info] APP: [ROBOT_STATUS] Derived ActiveGamepad 'XBOX' from NodeGraph #0
-[23:32:43] [info] APP: [ROBOT_STATUS] Derived 2 ActiveComm(s) from NodeGraph #0 comm_refs
-[23:32:43] [info] APP: [ROBOT_STATUS] Synced 2 connections from graph comm_refs (linked=0)
-[23:32:43] [info] APP: [ROBOT_STATUS] Synced graph from active NodeGraph #0 (ROV-XBOX)
-[23:32:49] [info] APP: [GAMEPAD] Gamepad routine stopped
-[23:32:49] [info] APP: [component] Loading component: C:\Users\29164\Desktop\Robot-UI\�ڲ��\asset\file\C2.rbt
-[23:32:49] [error] APP: [component] Cannot open component file: bad file: C:\Users\29164\Desktop\Robot-UI\�ڲ��\asset\file\C2.rbt
-[23:32:49] [info] APP: [APP] Robot config not found or invalid: C:\Users\29164\Desktop\Robot-UI\�ڲ��\asset\file\C2.rbt (Cannot open file: bad file: C:\Users\29164\Desktop\Robot-UI\�ڲ��\asset\file\C2.rbt)
-[23:32:49] [info] APP: [GAMEPAD] Gamepad routine started
-[23:32:54] [info] APP: [APP] Robot UI shutting down...
-[23:32:54] [info] APP: [APP] Kernel saved: C:\Users\29164\Desktop\Robot-UI\Robot-UI-master\bin\Dist-windows-x86_64\Robot-UI\..\..\..\asset\file\default.kernel
-[23:32:54] [info] APP: [GAMEPAD] Gamepad routine stopped
-[23:32:54] [info] APP: [APP] Gamepad thread joined
+[21:35:28] [info] APP: [SPLASH] monitor=(0, 0)-(2560, 1440) pos=(1000, 595) window=(1000, 595)-(1560, 845)
+[21:35:29] [info] APP: [APP] Robot UI application created
+[21:35:29] [info] APP: [APP] Robot UI initializing...
+[21:35:29] [info] APP: [GSTREAMER] Initializing GStreamer...
+[21:35:29] [info] APP: [GSTREAMER] Calling gst_init_check...
+[21:35:29] [info] APP: [GSTREAMER] GStreamer initialized successfully
+[21:35:29] [info] APP: [APP] ConfigManagers created
+[21:35:29] [info] APP: [MONITOR_WALL] MonitorWallPanel created
+[21:35:29] [info] APP: [APP] ImPlot context created
+[21:35:29] [info] APP: [PLUGIN] Exe dir: C:\Users\29164\Desktop\Robot-UI\Robot-UI-master\bin\Debug-windows-x86_64\Robot-UI
+[21:35:29] [info] APP: [PLUGIN]   candidate C:\Users\29164\Desktop\Robot-UI\Robot-UI-master\bin\Debug-windows-x86_64\plugins [missing] .ruiplug=0
+[21:35:29] [info] APP: [PLUGIN]   candidate C:\Users\29164\Desktop\Robot-UI\Robot-UI-master\bin\Debug-windows-x86_64\Robot-UI\plugins [missing] .ruiplug=0
+[21:35:29] [info] APP: [PLUGIN]   candidate C:\Users\29164\Desktop\Robot-UI\Robot-UI-master\plugins [dir] .ruiplug=0
+[21:35:30] [info] APP: [PLUGIN] init[Capture]: setImGuiContext
+[21:35:30] [info] APP: [PLUGIN] init[Capture]: setHostApi (abi=21, size=352)
+[21:35:30] [info] APP: [PLUGIN] init[Capture]: calling initializePlugin
+[21:35:30] [info] APP: [PLUGIN] [Capture] settings loaded from C:\Users\29164\Desktop\Robot-UI\Robot-UI-master\plugins\capture\data/capture.yaml (showBox=0)
+[21:35:30] [info] APP: [PLUGIN] Capture ready (mode=0 kind=1)
+[21:35:30] [info] APP: [PLUGIN] Loaded plugin 'Capture' id='plugin.Capture' (1.0.0)
+[21:35:30] [info] APP: [PLUGIN] init[Chinese (Simplified) (简体中文) Language Pack]: setHostApi (abi=21, size=352)
+[21:35:30] [info] APP: [PLUGIN] init[Chinese (Simplified) (简体中文) Language Pack]: calling initializePlugin
+[21:35:30] [info] APP: [PLUGIN] Language pack 'Chinese (Simplified) (简体中文) Language Pack' registered a translator
+[21:35:30] [info] APP: [PLUGIN] Chinese language pack enabled (573 entries)
+[21:35:30] [info] APP: [PLUGIN] Loaded plugin 'Chinese (Simplified) (简体中文) Language Pack' id='plugin.Chinese (Simplified) (简体中文) Language Pack' (1.0.0)
+[21:35:30] [info] APP: [PLUGIN] init[数据流监视]: setImGuiContext
+[21:35:30] [info] APP: [PLUGIN] init[数据流监视]: setHostApi (abi=21, size=352)
+[21:35:30] [info] APP: [PLUGIN] init[数据流监视]: calling initializePlugin
+[21:35:30] [info] APP: [PLUGIN] Loaded plugin '数据流监视' id='com.robotui.dataflow' (1.0.0)
+[21:35:30] [info] APP: [PLUGIN] init[Hello Native]: setImGuiContext
+[21:35:30] [info] APP: [PLUGIN] init[Hello Native]: setHostApi (abi=21, size=352)
+[21:35:30] [info] APP: [PLUGIN] init[Hello Native]: calling initializePlugin
+[21:35:30] [info] APP: [PLUGIN] hello_native initialized (host 1.0.0)
+[21:35:30] [info] APP: [PLUGIN] Loaded plugin 'Hello Native' id='plugin.Hello Native' (1.0.0)
+[21:35:30] [info] APP: [PLUGIN] init[Performance]: setImGuiContext
+[21:35:30] [info] APP: [PLUGIN] init[Performance]: setHostApi (abi=21, size=352)
+[21:35:30] [info] APP: [PLUGIN] init[Performance]: calling initializePlugin
+[21:35:30] [info] APP: [PLUGIN] [PerfMonitor] ready
+[21:35:30] [info] APP: [PLUGIN] Loaded plugin 'Performance' id='plugin.Performance' (1.0.0)
+[21:35:30] [info] APP: [PLUGIN] init[SLAM 惯导]: setImGuiContext
+[21:35:30] [info] APP: [PLUGIN] init[SLAM 惯导]: setHostApi (abi=21, size=352)
+[21:35:30] [info] APP: [PLUGIN] init[SLAM 惯导]: calling initializePlugin
+[21:35:30] [info] APP: [PLUGIN] SLAM INS plugin initialized
+[21:35:30] [info] APP: [PLUGIN] Loaded plugin 'SLAM 惯导' id='com.robotui.slam_ins' (1.0.0)
+[21:35:30] [info] APP: [PLUGIN] init[Snippet Library]: setImGuiContext
+[21:35:30] [info] APP: [PLUGIN] init[Snippet Library]: setHostApi (abi=21, size=352)
+[21:35:30] [info] APP: [PLUGIN] init[Snippet Library]: calling initializePlugin
+[21:35:30] [info] APP: [PLUGIN] snippet library ready (4 snippets, dir=C:\Users\29164\Desktop\Robot-UI\Robot-UI-master\plugins\snippet_library\data)
+[21:35:30] [info] APP: [PLUGIN] Loaded plugin 'Snippet Library' id='plugin.Snippet Library' (1.0.0)
+[21:35:30] [info] APP: [PLUGIN] init[Thrust Curve Editor]: setImGuiContext
+[21:35:30] [info] APP: [PLUGIN] init[Thrust Curve Editor]: setHostApi (abi=21, size=352)
+[21:35:30] [info] APP: [PLUGIN] init[Thrust Curve Editor]: calling initializePlugin
+[21:35:30] [info] APP: [PLUGIN] Loaded plugin 'Thrust Curve Editor' id='plugin.Thrust Curve Editor' (1.0.0)
+[21:35:30] [info] APP: [PLUGIN] init[UI Theme]: setImGuiContext
+[21:35:30] [info] APP: [PLUGIN] init[UI Theme]: setHostApi (abi=21, size=352)
+[21:35:30] [info] APP: [PLUGIN] init[UI Theme]: calling initializePlugin
+[21:35:30] [info] APP: [PLUGIN] Loaded plugin 'UI Theme' id='plugin.UI Theme' (1.0.0)
+[21:35:30] [info] APP: [PLUGIN] Scan finished: 9 file(s), 9 initialized, 0 menu item(s), 8 window(s)
+[21:35:30] [info] APP: [APP] Plugin system initialized
+[21:35:30] [info] APP: [PLUGIN] Restored plugin state: 0 disabled
+[21:35:30] [info] APP: [APP] Kernel loaded: C:\Users\29164\Desktop\Robot-UI\Robot-UI-master\bin\Debug-windows-x86_64\Robot-UI\..\..\..\asset\file\default.kernel
+[21:35:30] [info] APP: [APP] Loading workspace: C:\Users\29164\Desktop\Robot-UI\Robot-UI-master\asset\file\Beyond\Beyond.rbt
+[21:35:30] [info] APP: [RUNTIME] 使用图文件: Beyond.logic
+[21:35:30] [info] APP: [RUNTIME] 运行状态面板装载 'Beyond'：发送 8 帧 / 接收 2 帧
+[21:35:30] [info] APP: [INPUT] device 'xinput:0' 采样线程已启动（XInput slot 0）
+[21:35:30] [warning] APP: [INPUT] device 'xinput:0' 的 XInput slot 0 没有连接手柄
+[21:35:30] [info] APP: [INPUT] 链路 Beyond: 1 份输入 / 20 个字段已编译
+[21:35:30] [info] APP: [APP] 图传 Camera <- Camera.stream (rtsp://127.0.0.1:8554/main.264)
+[21:35:30] [info] APP: [APP] 视频图 Beyond.video: 2 节点 / 1 连线
+[21:35:30] [info] APP: [WARM] 工作区预热完成：23 个缩略图 / 29 个文件
+[21:35:30] [info] APP: [GRAPH] 工作区载入: 输入 1 份 / 协议 1 份
+[21:35:31] [info] APP: [GRAPH] 编辑器打开 'Beyond.logic': 59 节点 / 50 连线 / 2 全局变量
+[21:35:31] [info] APP: [ASSET] 图传编辑器 'Camera.stream': rtsp://127.0.0.1:8554/main.264
+[21:35:31] [info] APP: [ASSET] 生成的管线: rtspsrc location="rtsp://127.0.0.1:8554/main.264" protocols=tcp latency=200 drop-on-latency=true ! rtph264depay ! h264parse ! avdec_h264 max-threads=0 ! videoconvert ! video/x-raw,format=RGBA ! appsink name=mysink emit-signals=true sync=false max-buffers=0 drop=true
+[21:35:31] [info] APP: [ASSET] 绑定表重建：20 个物理键有绑定（mappings 20 条）
+[21:35:31] [info] APP: [ASSET] 手柄编辑器 'XBOX.input': 20 个 key
+[21:35:31] [info] APP: [APP] New-style project opened: C:\Users\29164\Desktop\Robot-UI\Robot-UI-master\asset\file\Beyond\Beyond.rbt ('Beyond', 1 条数传, 1 路图传)
+[21:35:31] [info] APP: [ENV] [INFO] Vulkan: NVIDIA GeForce RTX 4050 Laptop GPU / driver 48.376.0
+[21:35:31] [info] APP: [ENV] [INFO] GStreamer: GStreamer 1.28.2
+[21:35:31] [info] APP: [ENV] [INFO] GStreamer elements: 必需插件齐全
+[21:35:31] [info] APP: [ENV] [INFO] Hardware decoder: nvh264dec, d3d11h264dec
+[21:35:31] [info] APP: [ENV] [INFO] Workspace write: C:\Users\29164\Desktop\Robot-UI\Robot-UI-master\asset\file\Beyond\.cache
+[21:35:31] [info] APP: [ENV] [INFO] Disk: 74.2 GB free
+[21:35:31] [info] APP: [ENV] [INFO] Kernel: C:\Users\29164\Desktop\Robot-UI\Robot-UI-master\bin\Debug-windows-x86_64\Robot-UI\..\..\..\asset\file\default.kernel
+[21:35:31] [info] APP: [ENV] [INFO] Project: Beyond.rbt
+[21:35:31] [info] APP: [ENV] 诊断完成: 0 error / 0 warning / 8 info
+[21:35:31] [info] APP: [APP] Input thread started
+[21:35:31] [info] APP: [APP] Robot UI initialized successfully
+[21:35:31] [info] APP: [GAMEPAD] Input routine started
+[21:35:31] [warning] APP: [GLFW] DirectInput unavailable: Win32: Failed to create interface
+[22:11:38] [info] APP: [DRIVE] StartNamedImpl name=Beyond preview=1 guard=1 mode=0
+[22:11:38] [info] APP: [DRIVE] 预览模式：LoopbackTransport，不建立真实连接 (UDP)
+[22:11:38] [info] APP: [APP] 视频图 C:\Users\29164\Desktop\Robot-UI\Robot-UI-master\asset\file\Beyond\Beyond.video: 2 节点 / 1 连线
+[22:11:38] [info] APP: [DRIVE] 帧：发送 8 条，接收 2 条
+[22:11:38] [info] APP: [VIDEO] 视频图 .stream 已按磁盘刷新（1 路）
+[22:11:38] [info] APP: [VIDEO] 工程级视频图已启动（2 节点 / 1 路流）
+[22:11:38] [info] APP: [VIDEO] pipeline=filesrc location="C:/Users/29164/Desktop/Robot-UI/Robot-UI-master/asset/picture/Kernel.png" ! pngdec ! imagefreeze ! videoconvert ! videorate ! video/x-raw,format=RGBA,framerate=30/1 ! videoconvert ! video/x-raw,format=RGBA ! appsink name=preview_8 emit-signals=true sync=false async=false max-buffers=1 drop=true
+[22:11:38] [info] APP: [APP] 本地预览已启动（工作区级，不发送数据），globalMode=1
+[22:11:38] [info] APP: [DRIVE] 图加载：59 节点 / 50 连线 / 2 全局变量
+[22:11:38] [info] APP: [DRIVE] 图含状态/时间相关节点，求值策略强制为每 tick
+[22:11:38] [info] APP: [DRIVE] start -> 127.0.0.1:2200 @100Hz  graph='Beyond' 协议 11 行 33 字节  policy=0 tickRequired=1
+[22:11:42] [info] APP: [DRIVE] stopped: frames=2968 errors=0 recv=0
+[22:11:43] [info] APP: [VIDEO] 工程级视频图已停止
+[22:11:43] [info] APP: [APP] 本地预览已停止
+[22:11:44] [info] APP: [DRIVE] StartNamedImpl name=Beyond preview=1 guard=1 mode=0
+[22:11:44] [info] APP: [DRIVE] 预览模式：LoopbackTransport，不建立真实连接 (UDP)
+[22:11:44] [info] APP: [DRIVE] 帧：发送 8 条，接收 2 条
+[22:11:44] [info] APP: [APP] 视频图 C:\Users\29164\Desktop\Robot-UI\Robot-UI-master\asset\file\Beyond\Beyond.video: 2 节点 / 1 连线
+[22:11:44] [info] APP: [VIDEO] 视频图 .stream 已按磁盘刷新（1 路）
+[22:11:44] [info] APP: [VIDEO] 工程级视频图已启动（2 节点 / 1 路流）
+[22:11:44] [info] APP: [VIDEO] pipeline=filesrc location="C:/Users/29164/Desktop/Robot-UI/Robot-UI-master/asset/picture/Kernel.png" ! pngdec ! imagefreeze ! videoconvert ! videorate ! video/x-raw,format=RGBA,framerate=30/1 ! videoconvert ! video/x-raw,format=RGBA ! appsink name=preview_8 emit-signals=true sync=false async=false max-buffers=1 drop=true
+[22:11:44] [info] APP: [APP] 本地预览已启动（工作区级，不发送数据），globalMode=1
+[22:11:44] [info] APP: [DRIVE] 图加载：59 节点 / 50 连线 / 2 全局变量
+[22:11:44] [info] APP: [DRIVE] 图含状态/时间相关节点，求值策略强制为每 tick
+[22:11:44] [info] APP: [DRIVE] start -> 127.0.0.1:2200 @100Hz  graph='Beyond' 协议 11 行 33 字节  policy=0 tickRequired=1
+[22:11:45] [info] APP: [DRIVE] stopped: frames=488 errors=0 recv=0
+[22:11:46] [info] APP: [VIDEO] 工程级视频图已停止
+[22:11:46] [info] APP: [APP] 本地预览已停止
+[22:11:46] [info] APP: [DRIVE] StartNamedImpl name=Beyond preview=1 guard=1 mode=0
+[22:11:46] [info] APP: [DRIVE] 预览模式：LoopbackTransport，不建立真实连接 (UDP)
+[22:11:46] [info] APP: [DRIVE] 帧：发送 8 条，接收 2 条
+[22:11:46] [info] APP: [APP] 视频图 C:\Users\29164\Desktop\Robot-UI\Robot-UI-master\asset\file\Beyond\Beyond.video: 2 节点 / 1 连线
+[22:11:46] [info] APP: [VIDEO] 视频图 .stream 已按磁盘刷新（1 路）
+[22:11:46] [info] APP: [VIDEO] 工程级视频图已启动（2 节点 / 1 路流）
+[22:11:46] [info] APP: [VIDEO] pipeline=filesrc location="C:/Users/29164/Desktop/Robot-UI/Robot-UI-master/asset/picture/Kernel.png" ! pngdec ! imagefreeze ! videoconvert ! videorate ! video/x-raw,format=RGBA,framerate=30/1 ! videoconvert ! video/x-raw,format=RGBA ! appsink name=preview_8 emit-signals=true sync=false async=false max-buffers=1 drop=true
+[22:11:46] [info] APP: [APP] 本地预览已启动（工作区级，不发送数据），globalMode=1
+[22:11:46] [info] APP: [DRIVE] 图加载：59 节点 / 50 连线 / 2 全局变量
+[22:11:46] [info] APP: [DRIVE] 图含状态/时间相关节点，求值策略强制为每 tick
+[22:11:46] [info] APP: [DRIVE] start -> 127.0.0.1:2200 @100Hz  graph='Beyond' 协议 11 行 33 字节  policy=0 tickRequired=1
+[22:11:47] [info] APP: [DRIVE] stopped: frames=256 errors=0 recv=0
+[22:11:48] [info] APP: [VIDEO] 工程级视频图已停止
+[22:11:48] [info] APP: [APP] 本地预览已停止
+[22:11:48] [info] APP: [DRIVE] StartNamedImpl name=Beyond preview=1 guard=1 mode=0
+[22:11:48] [info] APP: [DRIVE] 预览模式：LoopbackTransport，不建立真实连接 (UDP)
+[22:11:48] [info] APP: [APP] 视频图 C:\Users\29164\Desktop\Robot-UI\Robot-UI-master\asset\file\Beyond\Beyond.video: 2 节点 / 1 连线
+[22:11:48] [info] APP: [DRIVE] 帧：发送 8 条，接收 2 条
+[22:11:48] [info] APP: [VIDEO] 视频图 .stream 已按磁盘刷新（1 路）
+[22:11:48] [info] APP: [VIDEO] 工程级视频图已启动（2 节点 / 1 路流）
+[22:11:48] [info] APP: [VIDEO] pipeline=filesrc location="C:/Users/29164/Desktop/Robot-UI/Robot-UI-master/asset/picture/Kernel.png" ! pngdec ! imagefreeze ! videoconvert ! videorate ! video/x-raw,format=RGBA,framerate=30/1 ! videoconvert ! video/x-raw,format=RGBA ! appsink name=preview_8 emit-signals=true sync=false async=false max-buffers=1 drop=true
+[22:11:48] [info] APP: [APP] 本地预览已启动（工作区级，不发送数据），globalMode=1
+[22:11:48] [info] APP: [DRIVE] 图加载：59 节点 / 50 连线 / 2 全局变量
+[22:11:48] [info] APP: [DRIVE] 图含状态/时间相关节点，求值策略强制为每 tick
+[22:11:48] [info] APP: [DRIVE] start -> 127.0.0.1:2200 @100Hz  graph='Beyond' 协议 11 行 33 字节  policy=0 tickRequired=1
+[22:11:48] [info] APP: [DRIVE] stopped: frames=0 errors=0 recv=0
+[22:11:48] [info] APP: [VIDEO] 工程级视频图已停止
+[22:11:48] [info] APP: [APP] 本地预览已停止
+[22:11:48] [info] APP: [DRIVE] StartNamedImpl name=Beyond preview=1 guard=1 mode=0
+[22:11:48] [info] APP: [DRIVE] 预览模式：LoopbackTransport，不建立真实连接 (UDP)
+[22:11:48] [info] APP: [DRIVE] 帧：发送 8 条，接收 2 条
+[22:11:48] [info] APP: [APP] 视频图 C:\Users\29164\Desktop\Robot-UI\Robot-UI-master\asset\file\Beyond\Beyond.video: 2 节点 / 1 连线
+[22:11:48] [info] APP: [VIDEO] 视频图 .stream 已按磁盘刷新（1 路）
+[22:11:48] [info] APP: [VIDEO] 工程级视频图已启动（2 节点 / 1 路流）
+[22:11:48] [info] APP: [VIDEO] pipeline=filesrc location="C:/Users/29164/Desktop/Robot-UI/Robot-UI-master/asset/picture/Kernel.png" ! pngdec ! imagefreeze ! videoconvert ! videorate ! video/x-raw,format=RGBA,framerate=30/1 ! videoconvert ! video/x-raw,format=RGBA ! appsink name=preview_8 emit-signals=true sync=false async=false max-buffers=1 drop=true
+[22:11:48] [info] APP: [APP] 本地预览已启动（工作区级，不发送数据），globalMode=1
+[22:11:48] [info] APP: [DRIVE] 图加载：59 节点 / 50 连线 / 2 全局变量
+[22:11:48] [info] APP: [DRIVE] 图含状态/时间相关节点，求值策略强制为每 tick
+[22:11:48] [info] APP: [DRIVE] start -> 127.0.0.1:2200 @100Hz  graph='Beyond' 协议 11 行 33 字节  policy=0 tickRequired=1
+[22:11:48] [info] APP: [DRIVE] stopped: frames=0 errors=0 recv=0
+[22:11:48] [info] APP: [VIDEO] 工程级视频图已停止
+[22:11:48] [info] APP: [APP] 本地预览已停止
+[22:11:48] [info] APP: [DRIVE] StartNamedImpl name=Beyond preview=1 guard=1 mode=0
+[22:11:48] [info] APP: [DRIVE] 预览模式：LoopbackTransport，不建立真实连接 (UDP)
+[22:11:48] [info] APP: [APP] 视频图 C:\Users\29164\Desktop\Robot-UI\Robot-UI-master\asset\file\Beyond\Beyond.video: 2 节点 / 1 连线
+[22:11:48] [info] APP: [DRIVE] 帧：发送 8 条，接收 2 条
+[22:11:48] [info] APP: [VIDEO] 视频图 .stream 已按磁盘刷新（1 路）
+[22:11:48] [info] APP: [VIDEO] 工程级视频图已启动（2 节点 / 1 路流）
+[22:11:48] [info] APP: [VIDEO] pipeline=filesrc location="C:/Users/29164/Desktop/Robot-UI/Robot-UI-master/asset/picture/Kernel.png" ! pngdec ! imagefreeze ! videoconvert ! videorate ! video/x-raw,format=RGBA,framerate=30/1 ! videoconvert ! video/x-raw,format=RGBA ! appsink name=preview_8 emit-signals=true sync=false async=false max-buffers=1 drop=true
+[22:11:48] [info] APP: [APP] 本地预览已启动（工作区级，不发送数据），globalMode=1
+[22:11:48] [info] APP: [DRIVE] 图加载：59 节点 / 50 连线 / 2 全局变量
+[22:11:48] [info] APP: [DRIVE] 图含状态/时间相关节点，求值策略强制为每 tick
+[22:11:48] [info] APP: [DRIVE] start -> 127.0.0.1:2200 @100Hz  graph='Beyond' 协议 11 行 33 字节  policy=0 tickRequired=1
+[22:11:48] [info] APP: [DRIVE] stopped: frames=0 errors=0 recv=0
+[22:11:48] [info] APP: [VIDEO] 工程级视频图已停止
+[22:11:48] [info] APP: [APP] 本地预览已停止
+[22:11:48] [info] APP: [DRIVE] StartNamedImpl name=Beyond preview=1 guard=1 mode=0
+[22:11:48] [info] APP: [DRIVE] 预览模式：LoopbackTransport，不建立真实连接 (UDP)
+[22:11:48] [info] APP: [DRIVE] 帧：发送 8 条，接收 2 条
+[22:11:48] [info] APP: [APP] 视频图 C:\Users\29164\Desktop\Robot-UI\Robot-UI-master\asset\file\Beyond\Beyond.video: 2 节点 / 1 连线
+[22:11:48] [info] APP: [VIDEO] 视频图 .stream 已按磁盘刷新（1 路）
+[22:11:48] [info] APP: [VIDEO] 工程级视频图已启动（2 节点 / 1 路流）
+[22:11:48] [info] APP: [VIDEO] pipeline=filesrc location="C:/Users/29164/Desktop/Robot-UI/Robot-UI-master/asset/picture/Kernel.png" ! pngdec ! imagefreeze ! videoconvert ! videorate ! video/x-raw,format=RGBA,framerate=30/1 ! videoconvert ! video/x-raw,format=RGBA ! appsink name=preview_8 emit-signals=true sync=false async=false max-buffers=1 drop=true
+[22:11:48] [info] APP: [APP] 本地预览已启动（工作区级，不发送数据），globalMode=1
+[22:11:49] [info] APP: [DRIVE] 图加载：59 节点 / 50 连线 / 2 全局变量
+[22:11:49] [info] APP: [DRIVE] 图含状态/时间相关节点，求值策略强制为每 tick
+[22:11:49] [info] APP: [DRIVE] start -> 127.0.0.1:2200 @100Hz  graph='Beyond' 协议 11 行 33 字节  policy=0 tickRequired=1
+[22:11:49] [info] APP: [DRIVE] stopped: frames=0 errors=0 recv=0
+[22:11:49] [info] APP: [VIDEO] 工程级视频图已停止
+[22:11:49] [info] APP: [APP] 本地预览已停止
+[22:11:49] [info] APP: [DRIVE] StartNamedImpl name=Beyond preview=1 guard=1 mode=0
+[22:11:49] [info] APP: [DRIVE] 预览模式：LoopbackTransport，不建立真实连接 (UDP)
+[22:11:49] [info] APP: [DRIVE] 帧：发送 8 条，接收 2 条
+[22:11:49] [info] APP: [APP] 视频图 C:\Users\29164\Desktop\Robot-UI\Robot-UI-master\asset\file\Beyond\Beyond.video: 2 节点 / 1 连线
+[22:11:49] [info] APP: [VIDEO] 视频图 .stream 已按磁盘刷新（1 路）
+[22:11:49] [info] APP: [VIDEO] 工程级视频图已启动（2 节点 / 1 路流）
+[22:11:49] [info] APP: [VIDEO] pipeline=filesrc location="C:/Users/29164/Desktop/Robot-UI/Robot-UI-master/asset/picture/Kernel.png" ! pngdec ! imagefreeze ! videoconvert ! videorate ! video/x-raw,format=RGBA,framerate=30/1 ! videoconvert ! video/x-raw,format=RGBA ! appsink name=preview_8 emit-signals=true sync=false async=false max-buffers=1 drop=true
+[22:11:49] [info] APP: [APP] 本地预览已启动（工作区级，不发送数据），globalMode=1
+[22:11:49] [info] APP: [DRIVE] 图加载：59 节点 / 50 连线 / 2 全局变量
+[22:11:49] [info] APP: [DRIVE] 图含状态/时间相关节点，求值策略强制为每 tick
+[22:11:49] [info] APP: [DRIVE] start -> 127.0.0.1:2200 @100Hz  graph='Beyond' 协议 11 行 33 字节  policy=0 tickRequired=1
+[22:11:50] [info] APP: [DRIVE] stopped: frames=712 errors=0 recv=0
+[22:11:51] [info] APP: [VIDEO] 工程级视频图已停止
+[22:11:51] [info] APP: [APP] 本地预览已停止
+[22:11:52] [info] APP: [RUNTIME] 协议配置已从磁盘重读（1 条链路）
+[22:11:52] [info] APP: [DRIVE] StartNamedImpl name=Beyond preview=0 guard=0 mode=0
+[22:11:52] [info] APP: [DRIVE] Beyond 求值策略: OnChange
+[22:11:52] [info] APP: [RUNTIME] 驱动已启动 127.0.0.1:2200 (UDP)
+[22:11:53] [info] APP: [DRIVE] UDP 本地端口 1100
+[22:11:53] [info] APP: [DRIVE] UDP 已连接 127.0.0.1:2200
+[22:11:53] [info] APP: [DRIVE] 帧：发送 8 条，接收 2 条
+[22:11:53] [info] APP: [LIVESTREAM] Connecting to rtsp://127.0.0.1:8554 (max 3 attempts)...
+[22:11:53] [info] APP: [LIVESTREAM]   Attempt 1 of 3...
+[22:11:53] [info] APP: [APP] 视频图 C:\Users\29164\Desktop\Robot-UI\Robot-UI-master\asset\file\Beyond\Beyond.video: 2 节点 / 1 连线
+[22:11:53] [info] APP: [VIDEO] 视频图 .stream 已按磁盘刷新（1 路）
+[22:11:53] [info] APP: [DRIVE] 图加载：59 节点 / 50 连线 / 2 全局变量
+[22:11:53] [info] APP: [DRIVE] 图含状态/时间相关节点，求值策略强制为每 tick
+[22:11:53] [info] APP: [DRIVE] start -> 127.0.0.1:2200 @100Hz  graph='Beyond' 协议 11 行 33 字节  policy=0 tickRequired=1
+[22:11:53] [info] APP: [VIDEO] 工程级视频图已启动（2 节点 / 1 路流）
+[22:11:53] [info] APP: [VIDEO] pipeline=rtspsrc location="rtsp://127.0.0.1:8554/main.264" protocols=tcp latency=200 drop-on-latency=true ! rtph264depay ! h264parse ! avdec_h264 max-threads=0 ! videoconvert ! video/x-raw,format=RGBA ! videoconvert ! videoconvert ! video/x-raw,format=RGBA ! appsink name=preview_8 emit-signals=true sync=false async=false max-buffers=1 drop=true
+[22:11:53] [info] APP: [APP] 联机运行已启动（真实连接 + 工程视频图）
+[22:11:55] [error] APP: [LIVESTREAM]   Attempt 1 of 3 FAILED: Could not open resource for reading and writing.
+[22:11:56] [info] APP: [LIVESTREAM]   Attempt 2 of 3...
+[22:11:56] [info] APP: [DRIVE] stopped: frames=2344 errors=0 recv=0
+[22:11:56] [info] APP: [RUNTIME] 已断开
+[22:11:57] [info] APP: [VIDEO] 工程级视频图已停止
+[22:11:57] [info] APP: [APP] 联机运行已停止

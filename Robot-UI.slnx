@@ -7,6 +7,8 @@
   </Configurations>
   <Project Path="Robot-UI\Robot-UI.vcxproj" Id="F665FC75-E232-5781-0B4C-4529F7778C0F" DefaultStartup="true">
   </Project>
+  <Project Path="tools\rov_simulator\rov_simulator.vcxproj" Id="BB7BB211-273C-2E48-F076-77C55CF67224">
+  </Project>
   <Folder Name="/Core/">
     <Project Path="Walnut\Walnut\Walnut.vcxproj" Id="C038E8D9-ACDA-12B0-9595-260481D69900">
     </Project>

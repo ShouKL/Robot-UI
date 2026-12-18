@@ -1,0 +1,3 @@
+- { name: "depth.value", type: f32, unit: m }
+- { name: "depth.offset", type: f32, const: 0.5 }
+

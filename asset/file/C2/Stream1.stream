@@ -1,0 +1,9 @@
+stream:
+  name: Stream1
+  link:
+    url: rtsp://127.0.0.1:8554/main.264
+    transport: rtsp
+  codec: h264
+  ip: 127.0.0.1
+  port: 8554
+  custom_path: /main.264

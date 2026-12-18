@@ -1,0 +1,20 @@
+comm:
+  link:
+    transport: tcp
+    host: 127.0.0.1
+    remote_port: 2200
+    local_port: 1100
+    send_freq_hz: 100
+    retry_count: 5
+    connect_retry: 5
+    send_retry: 2
+  serial:
+    com_port: ""
+    baud_rate: 115200
+    data_bits: 3
+    stop_bits: 0
+    parity: 0
+  send:
+    []
+  recv:
+    []

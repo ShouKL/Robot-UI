@@ -1,0 +1,16 @@
+# capture — written by the Capture plugin
+mode: 0
+kind: 1
+panel: Capture
+rect: 638,557,885,339
+has_rect: 1
+base: 1620,986
+dir: 
+format: 0
+quality: 92
+clipboard: 1
+show_box: 0
+save: 1
+delay: 0.0
+rec_fps: 30
+rec_bitrate: 8000

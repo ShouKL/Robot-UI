@@ -1,0 +1,8 @@
+project:
+  name: Beyond
+  format: 5
+  logic: Beyond.logic
+  video: Beyond.video
+  protocols: [ROV.protocol]
+  inputs: [XBOX.input]
+  streams: [Camera.stream]

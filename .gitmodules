@@ -15,3 +15,12 @@
 [submodule "vendor/jsonrpcpp"]
 	path = vendor/jsonrpcpp
 	url = https://github.com/badaix/jsonrpcpp
+[submodule "vendor/im3d"]
+	path = vendor/im3d
+	url = https://github.com/john-chapman/im3d.git
+[submodule "vendor/implot3d"]
+	path = vendor/implot3d
+	url = https://github.com/brenocq/implot3d.git
+[submodule "vendor/ImGuizmo"]
+	path = vendor/ImGuizmo
+	url = https://github.com/CedricGuillemet/ImGuizmo.git

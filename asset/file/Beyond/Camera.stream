@@ -1,0 +1,7 @@
+stream:
+  name: Camera
+  url: rtsp://127.0.0.1:8554/main.264
+  transport: tcp
+  latency_ms: 200
+  retry: 2
+  decoder: software

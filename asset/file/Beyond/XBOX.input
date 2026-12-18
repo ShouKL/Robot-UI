@@ -1,0 +1,29 @@
+input:
+  name: XBOX
+  type: xbox
+  device: xbox
+  source:
+    kind: xinput
+    index: 0
+  axes:
+    - {key: LT}
+    - {key: RT}
+    - {key: LSX}
+    - {key: LSY}
+    - {key: RSX}
+    - {key: RSY}
+  buttons:
+    - {key: B}
+    - {key: X}
+    - {key: Y}
+    - {key: LS}
+    - {key: RS}
+    - {key: UP}
+    - {key: DOWN}
+    - {key: LEFT}
+    - {key: RIGHT}
+    - {key: LB}
+    - {key: RB}
+    - {key: VIEW}
+    - {key: MENU}
+    - {key: A}

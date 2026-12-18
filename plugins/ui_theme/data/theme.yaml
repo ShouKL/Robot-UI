@@ -1,0 +1,11 @@
+# ui_theme — written by the UI Theme plugin
+theme: dougblinks
+invert: 0
+alpha: 1.000
+scale: 1.000
+spacing: 8.0
+frame_pad: 8.0
+win_pad: 10.0
+rounding: 6.0
+override_geom: 1
+font_px: 18.0

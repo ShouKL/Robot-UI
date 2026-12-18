@@ -1,0 +1,16 @@
+# capture — written by the Capture plugin
+mode: 0
+kind: 1
+panel: SLAM 惯导
+rect: 378,64,1804,1115
+has_rect: 1
+base: 1620,986
+dir: 
+format: 0
+quality: 92
+clipboard: 1
+show_box: 0
+save: 1
+delay: 0.0
+rec_fps: 30
+rec_bitrate: 8000

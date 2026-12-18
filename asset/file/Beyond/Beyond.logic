@@ -1,0 +1,2195 @@
+nodes:
+  - id: 215
+    type: 44
+    pos_x: -644
+    pos_y: 673
+    value: 0
+    key_name: XBOX.LSY
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      []
+    output_types:
+      - 0
+    pos_x: -644
+    pos_y: 673
+  - id: 218
+    type: 44
+    pos_x: 347
+    pos_y: 677
+    value: 0
+    key_name: XBOX.RSY
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      []
+    output_types:
+      - 0
+    pos_x: 347
+    pos_y: 677
+  - id: 220
+    type: 44
+    pos_x: 373
+    pos_y: 1158
+    value: 0
+    key_name: XBOX.RSX
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      []
+    output_types:
+      - 0
+    pos_x: 373
+    pos_y: 1158
+  - id: 226
+    type: 46
+    pos_x: 1051
+    pos_y: 1243
+    value: 0
+    key_name: ""
+    op_mode: 0
+    output_target: Motion.RZ
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      - 0
+    output_types:
+      []
+    pos_x: 1051
+    pos_y: 1243
+  - id: 238
+    type: 46
+    pos_x: -10
+    pos_y: 99
+    value: 0.850000024
+    key_name: ""
+    op_mode: 0
+    output_target: Motion.Angle
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      - 0
+    output_types:
+      []
+    pos_x: -10
+    pos_y: 99
+  - id: 253
+    type: 39
+    pos_x: 842
+    pos_y: 133
+    value: 1
+    key_name: ""
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: 0
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      - 2
+    output_types:
+      - 0
+    pos_x: 842
+    pos_y: 133
+  - id: 280
+    type: 47
+    pos_x: -436
+    pos_y: 775
+    value: 0.400000006
+    key_name: ""
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      - 0.1
+      - 0.4
+      - 1
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      - 2
+    output_types:
+      - 0
+    pos_x: -436
+    pos_y: 775
+  - id: 281
+    type: 38
+    pos_x: -644
+    pos_y: 865
+    value: 1
+    key_name: ""
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: 0
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      []
+    output_types:
+      - 2
+    pos_x: -644
+    pos_y: 865
+  - id: 290
+    type: 38
+    pos_x: -628
+    pos_y: 1393
+    value: 1
+    key_name: ""
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: 0
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      []
+    output_types:
+      - 2
+    pos_x: -628
+    pos_y: 1393
+  - id: 291
+    type: 47
+    pos_x: -419
+    pos_y: 1319
+    value: 0.400000006
+    key_name: ""
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      - 0.1
+      - 0.4
+      - 1
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      - 2
+    output_types:
+      - 0
+    pos_x: -419
+    pos_y: 1319
+  - id: 294
+    type: 0
+    pos_x: -100
+    pos_y: 1298
+    value: 0
+    key_name: ""
+    op_mode: 2
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      - 0
+      - 0
+    output_types:
+      - 0
+    pos_x: -100
+    pos_y: 1298
+  - id: 302
+    type: 38
+    pos_x: 347
+    pos_y: 853
+    value: 1
+    key_name: ""
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: 0
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      []
+    output_types:
+      - 2
+    pos_x: 347
+    pos_y: 853
+  - id: 303
+    type: 0
+    pos_x: 859
+    pos_y: 761
+    value: 0
+    key_name: ""
+    op_mode: 2
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      - 0
+      - 0
+    output_types:
+      - 0
+    pos_x: 859
+    pos_y: 761
+  - id: 307
+    type: 47
+    pos_x: 556
+    pos_y: 795
+    value: 0.400000006
+    key_name: ""
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      - 0.1
+      - 0.4
+      - 1
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      - 2
+    output_types:
+      - 0
+    pos_x: 556
+    pos_y: 795
+  - id: 314
+    type: 0
+    pos_x: 875
+    pos_y: 1209
+    value: 0
+    key_name: ""
+    op_mode: 2
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      - 0
+      - 0
+    output_types:
+      - 0
+    pos_x: 875
+    pos_y: 1209
+  - id: 315
+    type: 38
+    pos_x: 363
+    pos_y: 1317
+    value: 1
+    key_name: ""
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: 0
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      []
+    output_types:
+      - 2
+    pos_x: 363
+    pos_y: 1317
+  - id: 317
+    type: 47
+    pos_x: 572
+    pos_y: 1275
+    value: 0.400000006
+    key_name: ""
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      - 0.1
+      - 0.4
+      - 1
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      - 2
+    output_types:
+      - 0
+    pos_x: 572
+    pos_y: 1275
+  - id: 324
+    type: 12
+    pos_x: -332
+    pos_y: 596
+    value: 0
+    key_name: ""
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0.100000001
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      - 0
+    output_types:
+      - 0
+    pos_x: -332
+    pos_y: 596
+  - id: 327
+    type: 12
+    pos_x: -428
+    pos_y: 1127
+    value: 0
+    key_name: ""
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0.100000001
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      - 0
+    output_types:
+      - 0
+    pos_x: -428
+    pos_y: 1127
+  - id: 330
+    type: 12
+    pos_x: 553
+    pos_y: 615
+    value: 0
+    key_name: ""
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0.100000001
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      - 0
+    output_types:
+      - 0
+    pos_x: 553
+    pos_y: 615
+  - id: 333
+    type: 12
+    pos_x: 579
+    pos_y: 1099
+    value: 0
+    key_name: ""
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0.100000001
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      - 0
+    output_types:
+      - 0
+    pos_x: 579
+    pos_y: 1099
+  - id: 336
+    type: 44
+    pos_x: 236
+    pos_y: 37
+    value: 0
+    key_name: XBOX.UP
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      []
+    output_types:
+      - 1
+    pos_x: 236
+    pos_y: 37
+  - id: 339
+    type: 44
+    pos_x: 236
+    pos_y: 165
+    value: 0
+    key_name: XBOX.LEFT
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      []
+    output_types:
+      - 1
+    pos_x: 236
+    pos_y: 165
+  - id: 343
+    type: 44
+    pos_x: 236
+    pos_y: 293
+    value: 0
+    key_name: XBOX.DOWN
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      []
+    output_types:
+      - 1
+    pos_x: 236
+    pos_y: 293
+  - id: 406
+    type: 44
+    pos_x: 1058
+    pos_y: 20
+    value: 0
+    key_name: XBOX.UP
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      []
+    output_types:
+      - 0
+    pos_x: 1058
+    pos_y: 20
+  - id: 407
+    type: 44
+    pos_x: 1058
+    pos_y: 276
+    value: 0
+    key_name: XBOX.DOWN
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      []
+    output_types:
+      - 0
+    pos_x: 1058
+    pos_y: 276
+  - id: 425
+    type: 46
+    pos_x: 1682
+    pos_y: 137
+    value: 0
+    key_name: ""
+    op_mode: 0
+    output_target: ""
+    comm_index: 1
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      - 0
+    output_types:
+      []
+    pos_x: 1682
+    pos_y: 137
+  - id: 441
+    type: 20
+    pos_x: -420
+    pos_y: -141
+    value: 0
+    key_name: ""
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 1
+      - 0
+    input_types:
+      - 1
+    output_types:
+      - 1
+    pos_x: -420
+    pos_y: -141
+  - id: 442
+    type: 20
+    pos_x: -422
+    pos_y: 41
+    value: 0
+    key_name: ""
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 1
+      - 0
+    input_types:
+      - 1
+    output_types:
+      - 1
+    pos_x: -422
+    pos_y: 41
+  - id: 445
+    type: 20
+    pos_x: -422
+    pos_y: 217
+    value: 0
+    key_name: ""
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 1
+      - 0
+    input_types:
+      - 1
+    output_types:
+      - 1
+    pos_x: -422
+    pos_y: 217
+  - id: 448
+    type: 20
+    pos_x: -422
+    pos_y: 393
+    value: 0
+    key_name: ""
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 1
+      - 0
+    input_types:
+      - 1
+    output_types:
+      - 1
+    pos_x: -422
+    pos_y: 393
+  - id: 459
+    type: 49
+    pos_x: 624
+    pos_y: 39
+    value: 1
+    key_name: ""
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 3
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      - 0
+      - 1
+      - 2
+      - 3
+      - 4
+      - 5
+      - 6
+      - 7
+    state_f:
+      - 1
+      - 1
+      - 0
+      - 0
+    input_types:
+      - 0
+      - 0
+      - 0
+    output_types:
+      - 0
+    pos_x: 624
+    pos_y: 39
+  - id: 461
+    type: 20
+    pos_x: 436
+    pos_y: -25
+    value: 0
+    key_name: ""
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 1
+      - 0
+    input_types:
+      - 0
+    output_types:
+      - 1
+    pos_x: 436
+    pos_y: -25
+  - id: 464
+    type: 20
+    pos_x: 436
+    pos_y: 149
+    value: 0
+    key_name: ""
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 1
+      - 0
+    input_types:
+      - 0
+    output_types:
+      - 1
+    pos_x: 436
+    pos_y: 149
+  - id: 467
+    type: 20
+    pos_x: 436
+    pos_y: 325
+    value: 0
+    key_name: ""
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 1
+      - 0
+    input_types:
+      - 0
+    output_types:
+      - 1
+    pos_x: 436
+    pos_y: 325
+  - id: 477
+    type: 44
+    pos_x: 1058
+    pos_y: 147
+    value: 0
+    key_name: XBOX.LEFT
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      []
+    output_types:
+      - 0
+    pos_x: 1058
+    pos_y: 147
+  - id: 478
+    type: 49
+    pos_x: 1467
+    pos_y: 39
+    value: 0
+    key_name: ""
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 3
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      - 600
+      - 0
+      - -250
+      - 3
+      - 4
+      - 5
+      - 6
+      - 7
+    state_f:
+      - 0
+      - 1
+      - 0
+      - 0
+    input_types:
+      - 0
+      - 0
+      - 0
+    output_types:
+      - 0
+    pos_x: 1467
+    pos_y: 39
+  - id: 488
+    type: 20
+    pos_x: 1258
+    pos_y: -59
+    value: 0
+    key_name: ""
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 1
+      - 0
+    input_types:
+      - 0
+    output_types:
+      - 1
+    pos_x: 1258
+    pos_y: -59
+  - id: 491
+    type: 20
+    pos_x: 1258
+    pos_y: 117
+    value: 0
+    key_name: ""
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 1
+      - 0
+    input_types:
+      - 0
+    output_types:
+      - 1
+    pos_x: 1258
+    pos_y: 117
+  - id: 494
+    type: 20
+    pos_x: 1258
+    pos_y: 291
+    value: 0
+    key_name: ""
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 1
+      - 0
+    input_types:
+      - 0
+    output_types:
+      - 1
+    pos_x: 1258
+    pos_y: 291
+  - id: 504
+    type: 44
+    pos_x: 1333
+    pos_y: 1017
+    value: 0
+    key_name: XBOX.VIEW
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      []
+    output_types:
+      - 0
+    pos_x: 1333
+    pos_y: 1017
+  - id: 505
+    type: 48
+    pos_x: 1717
+    pos_y: 1003
+    value: 0
+    key_name: ""
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    shortcut_action: 14
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      - 0
+    output_types:
+      - 0
+    pos_x: 1717
+    pos_y: 1003
+  - id: 508
+    type: 20
+    pos_x: 1539
+    pos_y: 985
+    value: 0
+    key_name: ""
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 1
+      - 0
+    input_types:
+      - 0
+    output_types:
+      - 1
+    pos_x: 1539
+    pos_y: 985
+  - id: 513
+    type: 44
+    pos_x: -92
+    pos_y: -597
+    value: 0
+    key_name: XBOX.MENU
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      []
+    output_types:
+      - 0
+    pos_x: -92
+    pos_y: -597
+  - id: 546
+    type: 0
+    pos_x: -116
+    pos_y: 722
+    value: 0
+    key_name: ""
+    op_mode: 2
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      - 0
+      - 0
+    output_types:
+      - 0
+    pos_x: -116
+    pos_y: 722
+  - id: 550
+    type: 46
+    pos_x: 1061
+    pos_y: 787
+    value: 0
+    key_name: ""
+    op_mode: 0
+    output_target: Motion.Z
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      - 0
+    output_types:
+      []
+    pos_x: 1061
+    pos_y: 787
+  - id: 553
+    type: 46
+    pos_x: 85
+    pos_y: 1331
+    value: 0
+    key_name: ""
+    op_mode: 0
+    output_target: Motion.Y
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      - 0
+    output_types:
+      []
+    pos_x: 85
+    pos_y: 1331
+  - id: 556
+    type: 46
+    pos_x: 69
+    pos_y: 755
+    value: 0
+    key_name: ""
+    op_mode: 0
+    output_target: Motion.X
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      - 0
+    output_types:
+      []
+    pos_x: 69
+    pos_y: 755
+  - id: 559
+    type: 48
+    pos_x: 144
+    pos_y: -925
+    value: 0
+    key_name: ""
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      - 0
+    output_types:
+      - 0
+    pos_x: 144
+    pos_y: -925
+  - id: 562
+    type: 48
+    pos_x: 147.192383
+    pos_y: -733.461426
+    value: 0
+    key_name: ""
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      - 0
+    output_types:
+      - 0
+    pos_x: 147.192383
+    pos_y: -733.461426
+  - id: 565
+    type: 48
+    pos_x: 144
+    pos_y: -541
+    value: 0
+    key_name: ""
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      - 0
+    output_types:
+      - 0
+    pos_x: 144
+    pos_y: -541
+  - id: 568
+    type: 48
+    pos_x: 144
+    pos_y: -365
+    value: 0
+    key_name: ""
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      - 0
+    output_types:
+      - 0
+    pos_x: 144
+    pos_y: -365
+  - id: 571
+    type: 48
+    pos_x: 144
+    pos_y: -189
+    value: 0
+    key_name: ""
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      - 0
+    output_types:
+      - 0
+    pos_x: 144
+    pos_y: -189
+  - id: 579
+    type: 44
+    pos_x: -634
+    pos_y: 1218
+    value: 0
+    key_name: XBOX.LSX
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      []
+    output_types:
+      - 0
+    pos_x: -634
+    pos_y: 1218
+  - id: 581
+    type: 44
+    pos_x: -634
+    pos_y: 418
+    value: 0
+    key_name: XBOX.RB
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      []
+    output_types:
+      - 1
+    pos_x: -634
+    pos_y: 418
+  - id: 583
+    type: 44
+    pos_x: -634
+    pos_y: 242
+    value: 0
+    key_name: XBOX.LB
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      []
+    output_types:
+      - 1
+    pos_x: -634
+    pos_y: 242
+  - id: 585
+    type: 44
+    pos_x: -634
+    pos_y: 66
+    value: 0
+    key_name: XBOX.RT
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      []
+    output_types:
+      - 1
+    pos_x: -634
+    pos_y: 66
+  - id: 587
+    type: 44
+    pos_x: -634
+    pos_y: -127
+    value: 0
+    key_name: XBOX.LT
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      []
+    state_f:
+      - 0
+      - 0
+      - 0
+      - 0
+    input_types:
+      []
+    output_types:
+      - 1
+    pos_x: -634
+    pos_y: -127
+  - id: 589
+    type: 49
+    pos_x: -240
+    pos_y: 25
+    value: 0.850000024
+    key_name: ""
+    op_mode: 0
+    output_target: ""
+    comm_index: 0
+    global_var_id: -1
+    param:
+      - 4
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+      - 0
+    mode_labels:
+      - -0.1
+      - 0.3
+      - 0.5
+      - 0.8
+      - 4
+      - 5
+      - 6
+      - 7
+    state_f:
+      - 0.850000024
+      - 3
+      - 0
+      - 0
+    input_types:
+      - 1
+      - 1
+      - 1
+      - 1
+    output_types:
+      - 0
+    pos_x: -240
+    pos_y: 25
+links:
+  - id: 283
+    from_node: 281
+    from_pin: 0
+    to_node: 280
+    to_pin: 0
+  - id: 299
+    from_node: 291
+    from_pin: 0
+    to_node: 294
+    to_pin: 1
+  - id: 300
+    from_node: 290
+    from_pin: 0
+    to_node: 291
+    to_pin: 0
+  - id: 310
+    from_node: 302
+    from_pin: 0
+    to_node: 307
+    to_pin: 0
+  - id: 311
+    from_node: 307
+    from_pin: 0
+    to_node: 303
+    to_pin: 1
+  - id: 320
+    from_node: 315
+    from_pin: 0
+    to_node: 317
+    to_pin: 0
+  - id: 322
+    from_node: 317
+    from_pin: 0
+    to_node: 314
+    to_pin: 1
+  - id: 323
+    from_node: 314
+    from_pin: 0
+    to_node: 226
+    to_pin: 0
+  - id: 325
+    from_node: 215
+    from_pin: 0
+    to_node: 324
+    to_pin: 0
+  - id: 329
+    from_node: 327
+    from_pin: 0
+    to_node: 294
+    to_pin: 0
+  - id: 331
+    from_node: 218
+    from_pin: 0
+    to_node: 330
+    to_pin: 0
+  - id: 332
+    from_node: 330
+    from_pin: 0
+    to_node: 303
+    to_pin: 0
+  - id: 334
+    from_node: 220
+    from_pin: 0
+    to_node: 333
+    to_pin: 0
+  - id: 335
+    from_node: 333
+    from_pin: 0
+    to_node: 314
+    to_pin: 0
+  - id: 470
+    from_node: 336
+    from_pin: 0
+    to_node: 461
+    to_pin: 0
+  - id: 471
+    from_node: 461
+    from_pin: 0
+    to_node: 459
+    to_pin: 0
+  - id: 472
+    from_node: 339
+    from_pin: 0
+    to_node: 464
+    to_pin: 0
+  - id: 473
+    from_node: 464
+    from_pin: 0
+    to_node: 459
+    to_pin: 1
+  - id: 474
+    from_node: 343
+    from_pin: 0
+    to_node: 467
+    to_pin: 0
+  - id: 475
+    from_node: 467
+    from_pin: 0
+    to_node: 459
+    to_pin: 2
+  - id: 476
+    from_node: 459
+    from_pin: 0
+    to_node: 253
+    to_pin: 0
+  - id: 497
+    from_node: 477
+    from_pin: 0
+    to_node: 491
+    to_pin: 0
+  - id: 498
+    from_node: 406
+    from_pin: 0
+    to_node: 488
+    to_pin: 0
+  - id: 499
+    from_node: 407
+    from_pin: 0
+    to_node: 494
+    to_pin: 0
+  - id: 500
+    from_node: 488
+    from_pin: 0
+    to_node: 478
+    to_pin: 0
+  - id: 501
+    from_node: 491
+    from_pin: 0
+    to_node: 478
+    to_pin: 1
+  - id: 502
+    from_node: 494
+    from_pin: 0
+    to_node: 478
+    to_pin: 2
+  - id: 503
+    from_node: 478
+    from_pin: 0
+    to_node: 425
+    to_pin: 0
+  - id: 511
+    from_node: 504
+    from_pin: 0
+    to_node: 508
+    to_pin: 0
+  - id: 512
+    from_node: 508
+    from_pin: 0
+    to_node: 505
+    to_pin: 0
+  - id: 547
+    from_node: 324
+    from_pin: 0
+    to_node: 546
+    to_pin: 0
+  - id: 548
+    from_node: 280
+    from_pin: 0
+    to_node: 546
+    to_pin: 1
+  - id: 552
+    from_node: 303
+    from_pin: 0
+    to_node: 550
+    to_pin: 0
+  - id: 555
+    from_node: 294
+    from_pin: 0
+    to_node: 553
+    to_pin: 0
+  - id: 558
+    from_node: 546
+    from_pin: 0
+    to_node: 556
+    to_pin: 0
+  - id: 574
+    from_node: 513
+    from_pin: 0
+    to_node: 559
+    to_pin: 0
+  - id: 575
+    from_node: 513
+    from_pin: 0
+    to_node: 562
+    to_pin: 0
+  - id: 576
+    from_node: 513
+    from_pin: 0
+    to_node: 565
+    to_pin: 0
+  - id: 577
+    from_node: 513
+    from_pin: 0
+    to_node: 568
+    to_pin: 0
+  - id: 578
+    from_node: 513
+    from_pin: 0
+    to_node: 571
+    to_pin: 0
+  - id: 599
+    from_node: 589
+    from_pin: 0
+    to_node: 238
+    to_pin: 0
+  - id: 600
+    from_node: 441
+    from_pin: 0
+    to_node: 589
+    to_pin: 0
+  - id: 601
+    from_node: 442
+    from_pin: 0
+    to_node: 589
+    to_pin: 1
+  - id: 602
+    from_node: 445
+    from_pin: 0
+    to_node: 589
+    to_pin: 2
+  - id: 603
+    from_node: 448
+    from_pin: 0
+    to_node: 589
+    to_pin: 3
+  - id: 604
+    from_node: 587
+    from_pin: 0
+    to_node: 441
+    to_pin: 0
+  - id: 605
+    from_node: 585
+    from_pin: 0
+    to_node: 442
+    to_pin: 0
+  - id: 606
+    from_node: 583
+    from_pin: 0
+    to_node: 445
+    to_pin: 0
+  - id: 607
+    from_node: 581
+    from_pin: 0
+    to_node: 448
+    to_pin: 0
+  - id: 608
+    from_node: 579
+    from_pin: 0
+    to_node: 327
+    to_pin: 0
+globals:
+  - id: 0
+    name: mode
+    value: 1
+    type: 3
+    visible: true
+    enum_labels:
+      - Fast
+      - Medium
+      - Low
+active_robot_mode: ""
+active_gamepad_mode: ""
+comm_refs:
+  - 0
