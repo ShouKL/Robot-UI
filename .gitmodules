@@ -4,23 +4,23 @@
 	branch = Walnut-for-Robot-UI
 [submodule "vendor/imgui-node-editor"]
 	path = vendor/imgui-node-editor
-	url = https://github.com/thedmd/imgui-node-editor.git
+	url = https://github.com/ShouKL/imgui-node-editor.git
+	branch = robot-ui-compat
 [submodule "vendor/implot"]
 	path = vendor/implot
 	url = https://github.com/epezent/implot.git
 	branch = v0.16
 [submodule "vendor/ImTerm"]
 	path = vendor/ImTerm
-	url = https://github.com/Organic-Code/ImTerm.git
-[submodule "vendor/jsonrpcpp"]
-	path = vendor/jsonrpcpp
-	url = https://github.com/badaix/jsonrpcpp
+	url = https://github.com/ShouKL/ImTerm.git
+	branch = robot-ui-compat
 [submodule "vendor/im3d"]
 	path = vendor/im3d
 	url = https://github.com/john-chapman/im3d.git
 [submodule "vendor/implot3d"]
 	path = vendor/implot3d
-	url = https://github.com/brenocq/implot3d.git
+	url = https://github.com/ShouKL/implot3d.git
+	branch = robot-ui-compat
 [submodule "vendor/ImGuizmo"]
 	path = vendor/ImGuizmo
 	url = https://github.com/CedricGuillemet/ImGuizmo.git
