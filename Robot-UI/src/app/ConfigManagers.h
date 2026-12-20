@@ -1,17 +1,19 @@
+// ============================================================================
+// File   : Robot-UI/src/app/ConfigManagers.h
+// Module : App / Config
+// Brief  : 定义逻辑图编辑器与实时流配置管理器的统一持有类
+// Details:
+//   - 声明不可拷贝的 ConfigManagers，封装逻辑图编辑器与实时流管理器指针
+//   - 提供逻辑图编辑器、节点图、LiveStreamManager 及窗口开关状态的访问接口
+// ============================================================================
 #pragma once
-// ==========================================================================
-// ConfigManagers.h — 配置管理器宿主
-// --------------------------------------------------------------------------
-// 历史说明：前身是 legacy/RobotSettingPanel（"机器人设置面板"，从未被绘制），
-// 实际作用只是"管理器容器"。旧模型退役后只保留两个仍在使用中的管理器：
-//   LogicGraphEditor —— .logic 编辑与求值
-//   LiveStreamManager —— .stream 编辑与图传状态
-// ==========================================================================
-#include "../model/Stream.h"
-#include "../graph/LogicGraphEditor.h"
+
+#include "model/StreamModel.h"
+#include "ui/editors/LogicGraphCanvas.h"
 
 #include <memory>
 
+// 集中管理逻辑图编辑器、图传流管理器及流媒体窗口开关状态的容器类
 class ConfigManagers
 {
 public:
@@ -25,7 +27,6 @@ public:
     LogicGraph* GetNodeGraph() { return m_GraphMgr->GetSelectedGraph(); }
     LiveStreamManager* GetLiveStreamManager() { return m_StreamMgr.get(); }
 
-    // 图传子窗口开关（.kernel 持久化用）
     bool& GetLiveStreamerOpen() { return m_LiveStreamerOpen; }
 
 private:

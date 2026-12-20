@@ -16,7 +16,7 @@ project "rov_simulator"
    {
       "main.cpp",
       "rov_simulator.rc",
-      "../../Robot-UI/src/model/Protocol.cpp",
+      "../../Robot-UI/src/model/ProtocolModel.cpp",
       "../../Robot-UI/src/model/ProtocolStream.cpp",
       "../../Walnut/vendor/imgui/backends/imgui_impl_glfw.cpp",
       "../../Walnut/vendor/imgui/backends/imgui_impl_opengl3.cpp",
@@ -24,6 +24,7 @@ project "rov_simulator"
 
    includedirs
    {
+      "../../Robot-UI/src",
       "../../Robot-UI/src/model",
       "../../Walnut/vendor/glfw/include",
       "../../Walnut/vendor/yaml-cpp/include",

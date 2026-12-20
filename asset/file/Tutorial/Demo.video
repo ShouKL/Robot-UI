@@ -1,0 +1,6 @@
+video:
+  nodes:
+    - {id: 1, type: stream, stream: Demo, x: 60, y: 80}
+    - {id: 2, type: sink, role: preview, name: main_view, x: 360, y: 80}
+  links:
+    - {from: 1, to: 2}

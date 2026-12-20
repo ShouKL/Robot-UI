@@ -1,0 +1,8 @@
+project:
+  name: Tutorial
+  format: 5
+  logic: Demo.logic
+  video: Demo.video
+  protocols: [Demo.protocol]
+  inputs: [Demo.input]
+  streams: [Demo.stream]

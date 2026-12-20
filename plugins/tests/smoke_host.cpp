@@ -1,5 +1,6 @@
 // ABI 冒烟测试宿主：直接使用宿主工程里的 Plugin 类，不复制加载逻辑
 #include "Plugin.h"
+#include "../../Robot-UI/src/core/Version.h"
 
 #include <cstdio>
 
@@ -14,7 +15,7 @@ static RuiHostApi MakeHostApi()
     RuiHostApi api{};
     api.abi_version  = RUI_PLUGIN_API_VERSION;
     api.struct_size  = (uint32_t)sizeof(RuiHostApi);
-    api.host_version = "1.0.0";
+    api.host_version = ROBOTUI_VERSION;
     api.log          = &HostLog;
     api.data_dir     = []() -> const char* { return "plugins/tests/bin"; };
     return api;
@@ -45,8 +46,8 @@ static void RunCase(const char* title, const char* hostVersion)
 
 int main()
 {
-    RunCase("normal load (host 1.0.0)", "1.0.0");
-    RunCase("version mismatch (host 2.0.0, expect refusal)", "2.0.0");
+    RunCase("normal load (host " ROBOTUI_VERSION ")", ROBOTUI_VERSION);
+    RunCase("version mismatch (host 4.0.0, expect refusal)", "4.0.0");
     std::printf("== done ==\n");
     return 0;
 }

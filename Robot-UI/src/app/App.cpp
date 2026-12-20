@@ -1,49 +1,61 @@
-// ==========================================================================
-// App.cpp — 应用生命周期、主帧循环、窗口外壳（菜单/标题栏/停靠布局）与程序入口
-// ==========================================================================
-#include "App.h"
-#include "..\editor\AssetEditor.h"
+// ============================================================================
+// File   : Robot-UI/src/app/App.cpp
+// Module : App / Lifecycle
+// Brief  : 实现主应用层生命周期、启动环境检查及宿主窗口与菜单渲染
+// Details:
+//   - 构造与析构 Robot_UI_Layer，初始化 ImPlot 上下文、样式及面板与运行时回调
+//   - 驱动启动屏主题与进度刷新，并调用 envcheck::Run 检测阻塞环境问题
+//   - 实现宿主窗口注册与 DrawAboutWindow，展示版本、构建及 Vulkan 硬件信息
+// ============================================================================
+#include "app/App.h"
+#include "ui/editors/AssetEditor.h"
 #include <implot.h>
-#include "ConfigManagers.h"
-#include "..\runtime\RobotStateView.h"
-#include "..\io\FileManager.h"
-#include "..\plugin\PluginManager.h"
-#include "..\runtime\ProtocolRuntime.h"
-#include "..\ui\panel\ExtensionDetailPanel.h"
-#include "..\ui\panel\MonitorWallPanel.h"
-#include "..\ui\panel\OptionPanel.h"
-#include "..\ui\panel\TerminalPanel.h"
+#include "app/ConfigManagers.h"
+#include "runtime/bus/RobotStateView.h"
+#include "platform/RecentFileService.h"
+#include "plugin/PluginManager.h"
+#include "runtime/comm/ProtocolRuntime.h"
+#include "ui/panels/PluginDetailPanel.h"
+#include "ui/panels/MonitorWallPanel.h"
+#include "ui/panels/SettingsPanel.h"
+#include "ui/panels/TerminalPanel.h"
 #include "Walnut\Application.h"
 #include <cstdlib>
-#include "EnvironmentCheck.h"
-#include "..\core\Clipboard.h"
-#include "..\core\NotificationBus.h"
-#include "..\editor\FilePanel.h"
-#include "..\editor\LogicEditor.h"
-#include "..\editor\ProtocolEditor.h"
-#include "..\editor\RbtEditor.h"
-#include "..\editor\VideoEditor.h"
-#include "..\io\Config.h"
-#include "..\io\SaveService.h"
-#include "..\io\WorkspaceThumbs.h"
-#include "..\model\Project.h"
-#include "..\model\Protocol.h"
-#include "..\model\Stream.h"
-#include "..\graph\VideoGraph.h"
-#include "..\runtime\DeviceRegistry.h"
-#include "..\runtime\Driver.h"
-#include "..\runtime\InputRuntime.h"
-#include "..\runtime\TelemetryStore.h"
-#include "..\runtime\VideoRuntime.h"
-#include "..\ui\Icons.h"
-#include "..\ui\Sidebar.h"
-#include "..\ui\Style.h"
-#include "..\ui\panel\RuntimePanel.h"
+#include "app/EnvironmentCheck.h"
+#include "core/ClipboardService.h"
+#include "core/StringUtil.h"
+#include "core/GpuResourceRegistry.h"
+#include "core/NotificationBus.h"
+#include "document/EditorRegistry.h"
+#include "ui/editors/LogicEditor.h"
+#include "ui/editors/ProtocolEditor.h"
+#include "ui/editors/ProjectEditor.h"
+#include "ui/editors/VideoEditor.h"
+#include "core/SettingsService.h"
+#include "platform/FileService.h"
+#include "platform/SaveService.h"
+#include "ui/common/WorkspaceThumbCache.h"
+#include "model/ProjectModel.h"
+#include "model/InputModel.h"
+#include "model/ProtocolModel.h"
+#include "model/StreamModel.h"
+#include "model/VideoGraphModel.h"
+#include "runtime/input/DeviceRegistry.h"
+#include "runtime/comm/DriveRuntime.h"
+#include "runtime/input/InputRuntime.h"
+#include "runtime/bus/TelemetryStore.h"
+#include "runtime/video/VideoRuntime.h"
+#include "ui/common/Icons.h"
+#include "ui/common/UiTargets.h"
+#include "ui/panels/OnboardingPanel.h"
+#include "ui/panels/SidebarPanel.h"
+#include "ui/common/Style.h"
+#include "ui/panels/RuntimePanel.h"
 #include "Walnut/EntryPoint.h"
 #include "Walnut/Image.h"
 #include <GLFW/glfw3.h>
-#include "..\core\ManagerBase.h"
-#include "..\core\Version.h"
+#include "core/RenameNotifier.h"
+#include "core/Version.h"
 #define GLFW_EXPOSE_NATIVE_WIN32
 #include <GLFW/glfw3native.h>
 #include <imgui_internal.h>
@@ -58,13 +70,15 @@
 #include <utility>
 #pragma comment(lib, "winmm.lib")
 
-// 命令行传入的工程入口（双击 .rbt 时由 shell 以 argv[1] 传入）
 static std::string g_StartupProjectPath;
 
-// 打开的文件窗口列表：收集（保存到 .kernel）/ 恢复（启动时）。
-// 把当前 ImGui 主题传给原生 splash，让启动页和应用配色一致
+// ----------------------------------------------------------------------------
+// 启动画面样式同步
+// ----------------------------------------------------------------------------
+// 按当前 UI 主题亮度计算渐变配色并设置启动画面主题
 static void ApplySplashThemeFromStyle()
 {
+    // 将归一化浮点颜色截断并打包为 24 位 RGB 整数
     auto pack = [](const ImVec4& c) -> unsigned {
         auto ch = [](float v) { return (unsigned)(v <= 0.0f ? 0 : (v >= 1.0f ? 255 : (int)(v * 255.0f))); };
         return (ch(c.x) << 16) | (ch(c.y) << 8) | ch(c.z);
@@ -76,13 +90,13 @@ static void ApplySplashThemeFromStyle()
     const bool light = UI::Color::IsLightTheme();
     ImVec4 top = light ? scale(bg, 1.04f) : scale(bg, 1.22f);
     ImVec4 bottom = light ? scale(bg, 0.86f) : scale(bg, 0.55f);
-    // 深色主题下也给一点可读的明度，避免整个启动页纯黑
     auto floor4 = [](ImVec4 c, float lo) {
         c.x = c.x < lo ? lo : c.x;
         c.y = c.y < lo ? lo : c.y;
         c.z = c.z < lo ? lo : c.z;
         return c;
     };
+    // 深色模式下限制渐变色通道下限以避免背景过暗
     if (!light)
     {
         top = floor4(top, 0.17f);
@@ -93,14 +107,14 @@ static void ApplySplashThemeFromStyle()
         pack(UI::Color::V4(ImGuiCol_Text)), pack(UI::Color::TextMutedV4()));
 }
 
+// ----------------------------------------------------------------------------
+// 应用层生命周期与资源管理
+// ----------------------------------------------------------------------------
+// 初始化面板、服务、插件与默认工作区并启动输入线程
 Robot_UI_Layer::Robot_UI_Layer()
-    : m_AboutOpen(false), m_OptionOpen(false),
-    m_TerminalOpen(false)
 {
     WL_INFO_TAG("APP", "Robot UI initializing...");
-    // GLFW 默认把错误打到 stderr。手柄后端不可用时会每帧刷
-    // "Glfw Error 65544: Win32: Failed to create interface"：
-    // 这条只记一次（InputMapper 也会告警），其余仍按错误记录。
+    // 对 DirectInput 接口创建失败错误去重，避免重复输出告警日志
     glfwSetErrorCallback([](int code, const char* description) {
         static bool loggedDirectInputError = false;
         if (code == 0x10008 && description &&
@@ -145,8 +159,6 @@ Robot_UI_Layer::Robot_UI_Layer()
     m_Docs.SetGraphAction([this](int action) { ExecuteUiAction(action); });
     m_Docs.SetVideoConfigurer([this](VideoEditorPanel* panel) { ConfigureVideoEditor(panel); });
     m_MonitorWall = std::make_unique<MonitorWallPanel>();
-    if (std::getenv("ROBOTUI_MONITOR_WALL"))
-        m_MonitorWallOpen = true;
     m_FileManager = std::make_unique<FileManager>();
     m_TerminalPanel = std::make_unique<TerminalPanel>();
     m_PluginMgr = std::make_unique<PluginManager>();
@@ -158,7 +170,6 @@ Robot_UI_Layer::Robot_UI_Layer()
         else if (k == "video")
             OnVideoRenamed(oldName, newName);
         });
-    // 标题栏工具栏图标（Codicons，见 ui/Icons.h）
     m_TbNew = Icons::CreateAdd(16);
     m_TbBack = Icons::CreateArrowLeft(16);
     m_TbForward = Icons::CreateArrowRight(16);
@@ -175,49 +186,163 @@ Robot_UI_Layer::Robot_UI_Layer()
     m_Sidebar = std::make_unique<Sidebar>();
     m_Sidebar->SetWorkspaceModel(&m_WorkspaceModel);
     m_Sidebar->SetPluginManager(m_PluginMgr.get());
-    // 让插件能统计宿主内置面板的打开数
-    m_PluginMgr->SetPanelOpenCounter([this]() -> int
-        {
-            int n = 0;
-            if (m_OptionOpen)        ++n;
-            if (m_MonitorWallOpen)   ++n;
-            if (m_TerminalOpen)      ++n;
-            if (m_AboutOpen)         ++n;
-            if (m_ExtensionDetailOpen) ++n;
-            return n;
-        });
-    m_Sidebar->AddManagedWindow("Options", &m_OptionOpen);
-    m_Sidebar->AddManagedWindow("Monitor Wall", &m_MonitorWallOpen);
-    m_Sidebar->AddManagedWindow("Terminal", &m_TerminalOpen);
+    RegisterHostWindows();
+    if (std::getenv("ROBOTUI_MONITOR_WALL"))
+        m_Windows.Open("monitor_wall", true);
+    m_PluginMgr->SetPanelOpenCounter([this]() -> int { return m_Windows.OpenCount(); });
+    m_Windows.SyncToSidebar(*m_Sidebar);
     m_Sidebar->SetOpenDetail([this](const std::string& name) {
-        m_ExtensionDetailOpen = true;
         if (m_ExtensionDetail)
             m_ExtensionDetail->Open(name);
+        m_Windows.Open("ext_detail", true);
         });
     m_Sidebar->SetOnWorkspaceChanged([this]() { m_Workspace.Reload(WorkspaceService::Scope::All); });
     m_Sidebar->SetRobotStatusDrawer([this]() {
         if (m_RuntimePanel)
             m_RuntimePanel->DrawContent();
         });
-    // 左侧固定栏占位：DockSpace 整体右移，栏本身不可移动/缩放
+    m_Onboarding = std::make_unique<OnboardingPanel>();
+    {
+        OnboardingPanel::Callbacks cb;
+        cb.showSidebarView = [this](int viewIndex) {
+            if (!m_Sidebar)
+                return;
+            const Sidebar::View v = (viewIndex == 1) ? Sidebar::View::Extensions
+                : (viewIndex == 2) ? Sidebar::View::RobotStatus
+                : (viewIndex == 3) ? Sidebar::View::Windows
+                : Sidebar::View::Explorer;
+            m_Sidebar->ShowView(v);
+        };
+        cb.openTutorialWorkspace = [this]() {
+            return EnsureAndOpenTutorialWorkspace();
+        };
+        // 退出教程时清理教程记录并按目录归属恢复原工作区文档
+        cb.restoreWorkspace = [this]() {
+            m_Docs.CloseAll();
+            m_Windows.Close("option");
+            m_Windows.Close("ext_detail");
+            m_Windows.OpenRef("monitor_wall") = m_PreTutorialMonitorWall;
+            if (m_FileManager)
+            {
+                const std::string cur = m_FileManager->GetRobotPath();
+                if (!cur.empty() && cur.find("Tutorial.rbt") != std::string::npos)
+                    m_FileManager->RemoveRecentFile(cur);
+            }
+            const std::string prev = m_PreTutorialWorkspace;
+            const DocumentManager::WorkspaceSession prevSession = m_PreTutorialSession;
+            m_PreTutorialWorkspace.clear();
+            m_PreTutorialSession = {};
+            std::error_code ec;
+            if (!prev.empty() && std::filesystem::exists(std::filesystem::u8path(prev), ec))
+            {
+                m_Workspace.Open(prev);
+                const auto prevDir = std::filesystem::u8path(prev).parent_path();
+                auto belongsToPrev = [&](const std::string& f) {
+                    if (f.empty() || f.find("Tutorial") != std::string::npos)
+                        return false;
+                    std::error_code fec;
+                    const auto fp = std::filesystem::u8path(f);
+                    if (!std::filesystem::exists(fp, fec))
+                        return false;
+                    const auto fDir = fp.parent_path();
+                    return std::filesystem::equivalent(fDir, prevDir, fec) || fDir == prevDir;
+                };
+                for (const auto& f : prevSession.openFiles)
+                    if (belongsToPrev(f))
+                        OpenProjectFile(f);
+                if (belongsToPrev(prevSession.activeFile))
+                    OpenProjectFile(prevSession.activeFile);
+            }
+        };
+        cb.openWorkspaceFileByExt = [this](const char* ext) {
+            return OpenWorkspaceFileByExt(ext);
+        };
+        cb.openOptionSection = [this](int section) {
+            if (m_OptionPanel)
+                m_OptionPanel->SelectSection(section);
+            m_Windows.Open("option", true);
+        };
+        cb.closeOption = [this]() {
+            m_Windows.Close("option");
+        };
+        cb.openMonitorWall = [this]() {
+            m_Windows.Open("monitor_wall", true);
+        };
+        cb.stopPreviewIfRunning = [this]() {
+            if (IsSimulatingAny())
+                ToggleSimulate();
+        };
+        cb.queryLiveState = [this]() {
+            OnboardingPanel::LiveState st{};
+            if (IFilePanel* fp = filepanel::Focused(); fp && fp->IsOpen())
+            {
+                st.activeDocPath = fp->PanelPath();
+                st.activeDocDirty = fp->IsDirty();
+            }
+            const bool optOpen = m_Windows.IsOpen("option");
+            st.isSimulating = IsSimulatingAny();
+            st.optionOpen = optOpen;
+            st.optionOnShortcuts = optOpen && m_OptionPanel && m_OptionPanel->IsShortcutPage();
+            st.shortcutCapturing = optOpen && m_OptionPanel && m_OptionPanel->IsCapturingShortcut();
+            st.monitorWallOpen = m_Windows.IsOpen("monitor_wall");
+            st.extDetailOpen = m_Windows.IsOpen("ext_detail");
+            if (m_PluginMgr)
+                st.enabledPluginCount = (int)m_PluginMgr->GetEnabledPluginNames().size();
+            for (const auto& gf : m_GraphFiles)
+            {
+                if (gf && gf->IsOpen())
+                {
+                    st.logicNodeCount = gf->NodeCount();
+                    st.logicLinkCount = gf->LinkCount();
+                    break;
+                }
+            }
+            for (const auto& pf : m_ProtoEditors)
+            {
+                if (pf && pf->IsOpen())
+                {
+                    st.protocolType = pf->ProtocolType();
+                    break;
+                }
+            }
+            for (const auto& af : m_AssetFiles)
+            {
+                if (!af || !af->IsOpen())
+                    continue;
+                if (af->GetKind() == AssetEditorPanel::Kind::Input)
+                    st.inputIsKeyboard = af->IsKeyboardInput();
+                else if (af->GetKind() == AssetEditorPanel::Kind::Stream)
+                    st.streamPropCount = af->StreamPropCount();
+            }
+            for (const auto& vf : m_VideoEditors)
+            {
+                if (vf && vf->IsOpen())
+                {
+                    st.videoNodeCount = (int)vf->Graph().nodes.size();
+                    break;
+                }
+            }
+            return st;
+        };
+        cb.onVersionChanged = [this](int version) {
+            m_UiState.onboarding_version = version;
+            if (m_FileManager)
+                SaveKernelFile(m_FileManager->DeriveKernelPath());
+        };
+        m_Onboarding->SetCallbacks(std::move(cb));
+    }
     Walnut::Application::SetDockspaceLeftInset(Sidebar::TotalWidth);
     auto* rsp = m_ConfigManagers.get();
     m_RuntimePanel->SetLiveStreamManager(rsp->GetLiveStreamManager());
     m_MonitorWall->SetLiveStreamManager(rsp->GetLiveStreamManager());
-    // ---- 插件系统初始化 ----
     {
         m_PluginMgr->SetLogicGraphEditor(&rsp->GetLogicGraphEditor());
         m_PluginMgr->SetLiveStreamManager(rsp->GetLiveStreamManager());
         m_PluginMgr->SetRobotState(m_RobotState.get());
     }
+    // 在应用默认样式与加载插件前创建 ImPlot 绘图上下文
     ImPlot::CreateContext();
     WL_INFO_TAG("APP", "ImPlot context created");
-    // ---- 原生插件加载（.ruiplug）----
-    // 必须放在 ImGui/ImPlot 上下文就绪之后：插件在 initializePlugin() 里会注册
-    // ImGui 窗口，构造早期加载会拿到空上下文。
-    // 风格主权：插件启用时由 UI Theme 接管；插件被停用时退回宿主默认风格
-    // 风格主权：有插件声明 OWNS_STYLE 且启用时，宿主不回退默认风格
-    // （否则启动/启停瞬间会闪一下默认样式，等插件自愈 tick 才回来）
     m_PluginMgr->SetPluginsChangedCallback([this]() {
         if (!m_PluginMgr->AnyStyleOwnerEnabled())
         {
@@ -225,12 +350,12 @@ Robot_UI_Layer::Robot_UI_Layer()
             UI::ApplyDefaultStyle();
         }
         });
-    UI::ApplyDefaultStyle();      // 宿主唯一的默认风格（扫描前先铺底）
+    UI::ApplyDefaultStyle();
     ApplySplashThemeFromStyle();
     Walnut::Application::SetSplashProgress(0.08f, TR("Initializing UI"));
-    // 预热 node editor 上下文：第一次开 .logic 的大头在这里
     Walnut::Application::SetSplashProgress(0.12f, TR("Initializing Renderer"));
     Walnut::Application::PumpSplash();
+    // 构造并立即销毁临时 LogicEditorPanel 以预热相关渲染资源
     {
         LogicEditorPanel warm;
     }
@@ -240,9 +365,8 @@ Robot_UI_Layer::Robot_UI_Layer()
     ApplySplashThemeFromStyle();
     WL_INFO_TAG("APP", "Plugin system initialized");
     Walnut::Application::SetSplashProgress(0.32f, TR("Loading Config"));
-    timeBeginPeriod(1);  // Windows   → 1ms
-    // ---- 快捷键系统初始化（在加载文件之前设置默认值） ----
-    m_ShortcutManager.SetFileManager(m_FileManager.get());
+    // 设置 Windows 系统定时器最小精度为 1ms 以支持高频循环
+    timeBeginPeriod(1);
     m_ShortcutManager.SetFileCallbacks(
         [this]() { FileNew(); },
         [this]() { FileOpen(); },
@@ -252,23 +376,22 @@ Robot_UI_Layer::Robot_UI_Layer()
         [this]() { Undo(); },
         [this]() { Redo(); });
     m_ShortcutManager.InitPanelRefs(
-        &m_OptionOpen,
+        &m_Windows.OpenRef("option"),
         &m_RobotStatusOpen,
-        &m_TerminalOpen,
-        &m_MonitorWallOpen,
-        &m_AboutOpen);
+        &m_Windows.OpenRef("terminal"),
+        &m_Windows.OpenRef("monitor_wall"),
+        &m_Windows.OpenRef("about"));
     m_OptionPanel->SetShortcutManager(&m_ShortcutManager);
     m_OptionPanel->SetAutosavePtr(&m_UiState.autosave);
     LoadKernelFile(m_FileManager->DeriveKernelPath());
-    // 工作区入口：kernel 里记住的路径，没有就用默认工程
+    if (m_Onboarding)
+        m_Onboarding->SetPersistedVersion(m_UiState.onboarding_version);
     std::string robotPath;
     if (m_FileManager->HasRobotPath() && std::filesystem::exists(m_FileManager->GetRobotPath()))
         robotPath = m_FileManager->GetRobotPath();
     else
         robotPath = FileManager::GetExeDir() + "..\\..\\..\\asset\\file\\default.rbt";
-    // kernel 里恢复的 enabled 状态（LoadRobotFile 会覆盖 comm 配置，先存一份）
-    // 只有工作区才加载；没有就从默认配置开始（首次运行 / 旧格式残留）
-    // 两种都算工作区：旧格式（robot_ui_project）与新格式（project: + graphs/streams）
+    // 若非标准工程入口则尝试解析模型并按非空图列表兼容识别
     bool isWorkspace = ConfigSerializer::IsProject(ConfigSerializer::ResolveProjectEntry(robotPath));
     if (!isWorkspace)
     {
@@ -288,27 +411,25 @@ Robot_UI_Layer::Robot_UI_Layer()
         WL_INFO_TAG("APP", "No workspace at {}, starting with defaults", robotPath);
         m_FileManager->SetRobotPath("");
     }
-    // 启动环境诊断：warning/info 只写日志，blocking 才提示
     {
         std::string envRoot;
         if (!m_NewProjectPath.empty())
-            envRoot = std::filesystem::path(m_NewProjectPath).parent_path().string();
+            envRoot = FileService::PathToUtf8(std::filesystem::u8path(m_NewProjectPath).parent_path());
         else if (m_FileManager->HasRobotPath())
-            envRoot = std::filesystem::path(m_FileManager->GetRobotPath()).parent_path().string();
+            envRoot = FileService::PathToUtf8(std::filesystem::u8path(m_FileManager->GetRobotPath()).parent_path());
         const std::string kernel = m_FileManager->DeriveKernelPath();
         Walnut::Application::SetSplashProgress(0.42f, TR("Checking Environment"));
         Walnut::Application::PumpSplash();
+        // 在启动运行线程前执行环境检查，存在阻塞问题时弹出错误提示框
         const envcheck::Report env = envcheck::Run(envRoot, kernel);
         if (env.HasBlocking())
         {
-            MessageBoxA(nullptr,
-                TR("Environment check found blocking issues. See logs/APP.log.\n\nCheck Vulkan / GStreamer / project files and restart."),
-                "Robot UI — Environment Check", MB_OK | MB_ICONERROR);
+            MessageBoxW(nullptr,
+                rui::Utf8ToWide(TR("Environment check found blocking issues. See logs/APP.log.\n\nCheck Vulkan / GStreamer / project files and restart.")).c_str(),
+                L"Robot UI — Environment Check", MB_OK | MB_ICONERROR);
         }
     }
-    // 启动后强制断开所有连接（兜底保护）
     if (m_RobotState) m_RobotState->UnlinkAll();
-    // 命令行指定了工程入口 → 覆盖默认配置
     if (!g_StartupProjectPath.empty())
     {
         WL_INFO_TAG("APP", "Opening workspace from command line: {}", g_StartupProjectPath);
@@ -316,33 +437,23 @@ Robot_UI_Layer::Robot_UI_Layer()
         g_StartupProjectPath.clear();
 
     }
-    // ---- 恢复上次打开的文件窗口（.kernel 里记着；只恢复属于当前工作区的文件） ----
     if (!m_FileManager->GetRobotPath().empty())
     {
-        const std::string root = std::filesystem::path(m_FileManager->GetRobotPath()).parent_path().string();
-        // 只恢复属于当前工作区的文件
+        const std::string root = FileService::PathToUtf8(std::filesystem::u8path(m_FileManager->GetRobotPath()).parent_path());
         for (const auto& f : m_UiState.open_files)
         {
+            // 仅恢复路径归属当前工作区根目录且磁盘存在的历史文件
             if (!root.empty() && f.rfind(root, 0) == 0 && std::filesystem::exists(f))
                 OpenProjectFile(f);
         }
     }
-    // 调试/自动化：启动即打开一个文件（.video / .logic / .protocol / .rbt …）
     if (const char* openFile = std::getenv("ROBOTUI_OPEN_FILE"); openFile && *openFile)
     {
         WL_INFO_TAG("APP", "Opening file from ROBOTUI_OPEN_FILE: {}", openFile);
         OpenProjectFile(openFile);
     }
-    // 预热 LogicGraph 首帧
-    m_NeedNodeGraphWarmup = false;
-    {
-        auto& ngMgr = rsp->GetLogicGraphEditor();
-        if (ngMgr.GetItemCount() > 0 && ngMgr.GetSelectedGraph())
-            m_NeedNodeGraphWarmup = true;
-    }
-    // ---- 协议（字段级）：不再启动即弹窗（会盖住资源管理器）；从菜单/文件树打开 ----
-    // Start gamepad thread AFTER config is loaded (graph evaluator needs data)
     m_Running = true;
+    // 捕获输入线程启动异常以免外设线程创建失败导致进程退出
     try {
         m_InputThread = std::thread(&Robot_UI_Layer::InputRoutine, this);
         WL_INFO_TAG("APP", "Input thread started");
@@ -354,44 +465,54 @@ Robot_UI_Layer::Robot_UI_Layer()
         WL_ERROR_TAG("APP", "Failed to start gamepad thread: unknown error");
     }
     Walnut::Application::SetSplashProgress(1.0f, TR("Startup Complete"));
+    // 版本已达最新或指定了自动化运行环境变量时跳过新手引导
+    if (m_Onboarding &&
+        m_UiState.onboarding_version < OnboardingPanel::kCurrentVersion &&
+        !std::getenv("ROBOTUI_NO_ONBOARDING") &&
+        !std::getenv("ROBOTUI_OPEN_FILE") &&
+        !std::getenv("ROBOTUI_MONITOR_WALL") &&
+        !std::getenv("ROBOTUI_DRIVE_ALL") &&
+        !std::getenv("ROBOTUI_VIDEO_AUTORUN"))
+    {
+        m_Onboarding->Start(6);
+    }
     WL_INFO_TAG("APP", "Robot UI initialized successfully");
 }
 
+// 按依赖逆序停止视频、服务与工作线程并清理插件及 GPU 资源
 Robot_UI_Layer::~Robot_UI_Layer()
 {
     WL_INFO_TAG("APP", "Robot UI shutting down...");
+    // 先停视频流与后台服务并保存内核状态，再通知并等待线程汇合
     StopVideoGraph();
-    // ---- 先断开所有硬件连接，并停掉所有后台服务 ----
     m_Services.Shutdown();
-    // ---- 自动保存 .kernel ----
     if (m_FileManager)
         SaveKernelFile(m_FileManager->DeriveKernelPath());
     m_Running = false;
+    m_DriveSineStop = true;
+    if (m_DriveSineThread.joinable())
+        m_DriveSineThread.join();
     if (m_InputThread.joinable())
     {
         m_InputThread.join();
         WL_INFO_TAG("APP", "Input thread joined");
     }
-    // 停掉设备采样线程（必须在 GLFW 销毁前）
     WL_INFO_TAG("APP", "device threads stopped");
-    // 先释放缩略图纹理/隐藏面板，再让 Vulkan/ImGui 退出；否则设备销毁后
-    // Walnut::Image 析构会报 VUID-vkDestroyDevice 子对象未销毁，甚至 vector 越界。
-    WorkspaceThumbs::Get().Clear();
+    // 先释放 GPU 资源并清空编辑器面板，再停止协议与卸载插件
+    GpuResourceRegistry::ReleaseAll();
     m_ProtoEditors.clear();
     m_RbtPanels.clear();
     m_AssetFiles.clear();
     m_GraphFiles.clear();
-    // 视频图运行时：先停管线再让编辑器析构（纹理/Walnut::Image 要在渲染层还活着时释放）
     m_VideoEditors.clear();
     WL_INFO_TAG("APP", "editors closed");
-    // 关窗阶段：先停插件（可能有后台线程），再让面板析构
     protocol_runtime::Manager::Get().StopAll();
     if (m_PluginMgr) { m_PluginMgr.reset(); WL_INFO_TAG("APP", "plugins unloaded"); }
-    // 注意：不要在这里 ImPlot::DestroyContext()。此时 ImGui 上下文可能已被
-    // Walnut 关闭，ImPlot 断言会直接 abort。进程退出时一并回收即可。
+    // 与构造函数中的 timeBeginPeriod 配对恢复系统定时器精度
+    timeEndPeriod(1);
 }
 
-// ---- 文件操作（菜单入口） ----
+// 释放标题栏图标、插件纹理及 GPU 资源并清空全部编辑器
 void Robot_UI_Layer::ReleaseTitlebarIcons()
 {
     m_TbBack.reset();
@@ -405,11 +526,9 @@ void Robot_UI_Layer::ReleaseTitlebarIcons()
     m_TbStop.reset();
     m_TbCode.reset();
     m_TbNew.reset();
-    if (m_Sidebar) m_Sidebar->ReleaseIcons();
-    if (m_OptionPanel) m_OptionPanel->ReleaseIcons();
+    // 先销毁插件纹理与全局 GPU 资源并刷盘，再清空编辑器实例
     if (m_PluginMgr) m_PluginMgr->ReleaseTextures();
-    WorkspaceThumbs::Get().Clear();
-    // 编辑器都在设备销毁前显式析构；否则它们持有的纹理/ImGui 状态会拖到后面
+    GpuResourceRegistry::ReleaseAll();
     SaveService::Get().Flush();
     m_ProtoEditors.clear();
     m_RbtPanels.clear();
@@ -436,155 +555,520 @@ Walnut::Image* Robot_UI_Layer::ToolbarIcon(int kind)
     }
 }
 
-// ---- 快捷键处理（委托给 ShortcutManager） ----
-// 快捷键系统已提取到 ShortcutManager.h / .cpp
-// m_ShortcutManager 在构造函数中注入依赖
-// 宿主面板默认停靠到主工作区：避免浮动窗口压住左侧栏。
-// ImGuiCond_Once = 每次启动第一次打开时生效；用户之后仍可自由拖出。
-static void DockHostPanelOnce()
+// ----------------------------------------------------------------------------
+// 宿主窗口注册与关于面板
+// ----------------------------------------------------------------------------
+// 向WindowManager注册宿主面板及停靠槽位与绘制回调
+void Robot_UI_Layer::RegisterHostWindows()
 {
-    ImGuiContext* ctx = ImGui::GetCurrentContext();
-    // GetID() 在「没有当前窗口」时会隐式创建 Debug##Default，
-    // 那样窗口栈就多一层，帧末断言。所以必须先确认有当前窗口。
-    if (!ctx || !ctx->CurrentWindow)
-        return;
-    ImGui::SetNextWindowDockID(ImGui::GetID("MyDockspace"), ImGuiCond_FirstUseEver);
-}
-
-// ---------------- 收纳盒布局的保存 / 恢复 ----------------
-// 编码：S <0=水平|1=垂直> <ratio> 表示分屏；L 表示叶子，随后是窗口标题
-static void SaveNode(ImGuiDockNode* node, std::vector<std::string>& out)
-{
-    if (!node) return;
-    if (node->IsSplitNode())
-    {
-        char buf[64];
-        const int axis = (node->SplitAxis == ImGuiAxis_Y) ? 1 : 0;
-        float ratio = 0.5f;
-        if (node->ChildNodes[0] && node->Size.x + node->Size.y > 0.0f)
-        {
-            const float total = (axis == 0) ? node->Size.x : node->Size.y;
-            const float first = (axis == 0) ? node->ChildNodes[0]->Size.x : node->ChildNodes[0]->Size.y;
-            if (total > 1.0f) ratio = first / total;
+    m_Windows.Register({
+        "about", "About", TR("About"),
+        WindowManager::DockSlot::Floating, false, false, false,
+        [this](bool* pOpen) { DrawAboutWindow(pOpen); }
+    });
+    m_Windows.Register({
+        "option", "Options", TR("Option"),
+        WindowManager::DockSlot::Center, false, false, true,
+        [this](bool* pOpen) {
+            if (m_OptionPanel)
+                m_OptionPanel->DrawOptionPanel(pOpen);
         }
-        std::snprintf(buf, sizeof(buf), "S %d %.3f", axis, ratio);
-        out.push_back(buf);
-        SaveNode(node->ChildNodes[0], out);
-        SaveNode(node->ChildNodes[1], out);
-        return;
-    }
-    out.push_back("L");
-    for (int i = 0; i < node->Windows.Size; ++i)
-        if (node->Windows[i] && node->Windows[i]->Name)
-            out.push_back(node->Windows[i]->Name);
-}
-
-// 返回下一个待解析的下标
-static std::vector<std::pair<std::string, ImGuiID>> g_RestoreMap;
-
-static std::vector<std::pair<std::string, ImGuiID>> g_PendingDock;
-
-// 用节点 ID 递归重建（不能用 GetNode 查，Finish 之前查不到）
-static int RestoreNode(ImGuiID nodeId, const std::vector<std::string>& in, int idx)
-{
-    if (idx >= (int)in.size())
-        return idx;
-    const std::string& line = in[idx];
-    if (line[0] == 'S')
-    {
-        int axis = 0;
-        float ratio = 0.5f;
-        if (std::sscanf(line.c_str(), "S %d %f", &axis, &ratio) != 2)
-        {
-            axis = 0;
-            ratio = 0.5f;
+    });
+    m_Windows.Register({
+        "monitor_wall", "Monitor Wall", TR("Monitor Wall"),
+        WindowManager::DockSlot::Center, false, false, true,
+        [this](bool* pOpen) {
+            if (!m_MonitorWall)
+                return;
+            // 环境变量置位时强制聚焦监视墙并同步当前选中视频流索引
+            if (std::getenv("ROBOTUI_MONITOR_WALL"))
+                ImGui::SetNextWindowFocus();
+            auto* lsm = m_ConfigManagers ? m_ConfigManagers->GetLiveStreamManager() : nullptr;
+            m_MonitorWall->SetActiveStreamIndex(lsm ? lsm->GetSelectedIndex() : 0);
+            m_MonitorWall->Draw(pOpen);
         }
-        if (ratio < 0.1f) ratio = 0.1f;
-        if (ratio > 0.9f) ratio = 0.9f;
-        ImGuiID first = 0, second = 0;
-        const ImGuiDir dir = (axis == 1) ? ImGuiDir_Up : ImGuiDir_Left;
-        ImGui::DockBuilderSplitNode(nodeId, dir, ratio, &first, &second);
-        idx = RestoreNode(first, in, idx + 1);
-        idx = RestoreNode(second, in, idx);
-        return idx;
-    }
-    // 叶子：记录窗口 → 该叶子节点 ID
-    ++idx;
-    while (idx < (int)in.size() && in[idx][0] != 'S' && in[idx][0] != 'L')
-    {
-        g_RestoreMap.emplace_back(in[idx], nodeId);
-        ++idx;
-    }
-    return idx;
+    });
+    m_Windows.Register({
+        "terminal", "Terminal", "Terminal",
+        WindowManager::DockSlot::Bottom, false, true, true,
+        [this](bool* pOpen) {
+            if (m_TerminalPanel)
+                m_TerminalPanel->Draw(pOpen);
+        }
+    });
+    m_Windows.Register({
+        "ext_detail", "Extension Detail", "",
+        WindowManager::DockSlot::Center, false, false, false,
+        [this](bool* pOpen) {
+            if (m_ExtensionDetail)
+                m_ExtensionDetail->Draw(pOpen);
+        }
+    });
 }
 
+// 绘制关于窗口，展示应用构建信息、Vulkan设备属性与依赖库
+void Robot_UI_Layer::DrawAboutWindow(bool* pOpen)
+{
+    ImGui::SetNextWindowSize(ImVec2(520, 560), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(440, 380), ImVec2(900, 900));
+    if (ImGui::Begin(TR("About"), pOpen,
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
+    {
+        auto kvLink = [](const char* label, const char* display, const char* url) {
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::TextDisabled("%s", label);
+            ImGui::TableSetColumnIndex(1);
+            ImGui::TextColored(ImVec4(0.3f, 0.7f, 1.0f, 1.0f), "%s", display);
+            if (ImGui::IsItemHovered())
+            {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                ImGui::SetTooltip("%s", TR("Click to open in browser"));
+                if (ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+                    ShellExecuteA(nullptr, "open", url, nullptr, nullptr, SW_SHOWNORMAL);
+            }
+        };
+
+        const float buttonHeight = 30.0f;
+        // 为底部关闭按钮预留高度，防止滚动子窗口内容遮挡按钮
+        const float footerReserve = buttonHeight + ImGui::GetStyle().ItemSpacing.y * 2.0f + 4.0f;
+        const float contentHeight = std::max(80.0f, ImGui::GetContentRegionAvail().y - footerReserve);
+
+        ImGui::BeginChild("AboutContent", ImVec2(0, contentHeight), false, ImGuiWindowFlags_AlwaysVerticalScrollbar);
+        {
+            ImGui::TextColored(ImVec4(0.3f, 0.7f, 1.0f, 1.0f), "%s", ROBOTUI_APP_NAME);
+            ImGui::SameLine();
+            ImGui::TextUnformatted(ROBOTUI_VERSION_DISPLAY);
+            ImGui::SameLine();
+            ImGui::TextDisabled("·  C++20  ·  Vulkan  ·  Windows x64");
+            ImGui::Spacing();
+            ImGui::TextWrapped("%s", TR("Unified desktop platform for robot configuration, control, simulation, and telemetry monitoring."));
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
+
+            if (ImGui::CollapsingHeader(TR("Overview"), ImGuiTreeNodeFlags_DefaultOpen))
+            {
+                ImGui::Bullet(); ImGui::TextWrapped("%s", TR("Project Workspace (.rbt): visual editors for .logic, .protocol, .input, .stream, and .video"));
+                ImGui::Bullet(); ImGui::TextWrapped("%s", TR("Runtime & Bus: Preview / Live modes, named Driver threads, and unified ChannelHub"));
+                ImGui::Bullet(); ImGui::TextWrapped("%s", TR("Video Pipeline: GStreamer-backed decoding, video processing graph, and Monitor Wall"));
+                ImGui::Bullet(); ImGui::TextWrapped("%s", TR("Native Extensions (.ruiplug): C-ABI plugins for MAVLink, Data Flow, SLAM/INS, Capture, Themes, and i18n"));
+            }
+
+            ImGui::Spacing();
+            if (ImGui::CollapsingHeader(TR("Build & Runtime"), ImGuiTreeNodeFlags_DefaultOpen))
+            {
+                if (UI::BeginKvTable("##about_build"))
+                {
+                    UI::KvRow(TR("Version"), ROBOTUI_VERSION_DISPLAY);
+#if defined(WL_DEBUG)
+                    UI::KvRow(TR("Config"), TR("Debug"));
+#elif defined(WL_RELEASE)
+                    UI::KvRow(TR("Config"), TR("Release"));
+#elif defined(WL_DIST)
+                    UI::KvRow(TR("Config"), TR("Distribution"));
+#else
+                    UI::KvRow(TR("Config"), TR("Unknown"));
+#endif
+                    char builtBuf[64];
+                    std::snprintf(builtBuf, sizeof(builtBuf), "%s %s", __DATE__, __TIME__);
+                    UI::KvRow(TR("Built"), builtBuf);
+
+                    char compilerBuf[64];
+#ifdef _MSC_VER
+                    std::snprintf(compilerBuf, sizeof(compilerBuf), "MSVC %d.%02d", _MSC_VER / 100, _MSC_VER % 100);
+#elif defined(__clang__)
+                    std::snprintf(compilerBuf, sizeof(compilerBuf), "Clang %d.%d.%d", __clang_major__, __clang_minor__, __clang_patchlevel__);
+#elif defined(__GNUC__)
+                    std::snprintf(compilerBuf, sizeof(compilerBuf), "GCC %d.%d.%d", __GNUC__, __GNUC_MINOR__, __GNUC_PATCHLEVEL__);
+#else
+                    std::snprintf(compilerBuf, sizeof(compilerBuf), "Unknown");
+#endif
+                    UI::KvRow(TR("Compiler"), compilerBuf);
+                    UI::KvRow(TR("Standard"), "C++20 / Windows x64");
+
+                    char abiBuf[64];
+                    std::snprintf(abiBuf, sizeof(abiBuf), "v%u (min v%u)",
+                        static_cast<unsigned>(RUI_PLUGIN_API_VERSION),
+                        static_cast<unsigned>(RUI_PLUGIN_MIN_API_VERSION));
+                    UI::KvRow(TR("Plugin ABI"), abiBuf);
+
+                    if (m_PluginMgr)
+                    {
+                        char extBuf[96];
+                        std::snprintf(extBuf, sizeof(extBuf), TR("%zu enabled / %zu installed"),
+                            m_PluginMgr->GetEnabledPluginNames().size(),
+                            m_PluginMgr->GetPluginCount());
+                        UI::KvRow(TR("Extensions"), extBuf);
+                    }
+                    ImGui::EndTable();
+                }
+            }
+
+            ImGui::Spacing();
+            if (ImGui::CollapsingHeader(TR("Graphics")))
+            {
+                if (UI::BeginKvTable("##about_gfx"))
+                {
+                    UI::KvRow(TR("Backend"), "Vulkan");
+                    VkPhysicalDeviceProperties props = {};
+                    if (VkPhysicalDevice phys = Walnut::Application::GetPhysicalDevice())
+                        vkGetPhysicalDeviceProperties(phys, &props);
+                    UI::KvRow(TR("GPU"), props.deviceName[0] ? props.deviceName : "-");
+                    char apiBuf[48];
+                    std::snprintf(apiBuf, sizeof(apiBuf), "%u.%u.%u",
+                        VK_API_VERSION_MAJOR(props.apiVersion),
+                        VK_API_VERSION_MINOR(props.apiVersion),
+                        VK_API_VERSION_PATCH(props.apiVersion));
+                    UI::KvRow(TR("Vulkan API"), apiBuf);
+                    char drvBuf[48];
+                    // 按vendorID分支解包不同GPU厂商的Vulkan驱动版本号位域
+                    if (props.vendorID == 0x10DE)
+                    {
+                        std::snprintf(drvBuf, sizeof(drvBuf), "%u.%02u.%u.%u",
+                            (props.driverVersion >> 22) & 0x3ffu,
+                            (props.driverVersion >> 14) & 0x0ffu,
+                            (props.driverVersion >> 6) & 0x0ffu,
+                            props.driverVersion & 0x3fu);
+                    }
+                    else if (props.vendorID == 0x8086)
+                    {
+                        std::snprintf(drvBuf, sizeof(drvBuf), "%u.%u",
+                            props.driverVersion >> 14,
+                            props.driverVersion & 0x3fffu);
+                    }
+                    else
+                    {
+                        std::snprintf(drvBuf, sizeof(drvBuf), "%u.%u.%u",
+                            VK_API_VERSION_MAJOR(props.driverVersion),
+                            VK_API_VERSION_MINOR(props.driverVersion),
+                            VK_API_VERSION_PATCH(props.driverVersion));
+                    }
+                    UI::KvRow(TR("Driver"), drvBuf);
+                    ImGui::EndTable();
+                }
+            }
+
+            ImGui::Spacing();
+            if (ImGui::CollapsingHeader(TR("Third-Party")))
+            {
+                ImGui::BulletText("Dear ImGui 1.87 (docking) & Walnut");
+                ImGui::BulletText("ImPlot 0.16 / ImPlot3D 0.6 / Im3d / ImGuizmo");
+                ImGui::BulletText("imgui-node-editor & ImTerm");
+                ImGui::BulletText("GLFW 3.4 & Vulkan SDK");
+                ImGui::BulletText("GStreamer 1.0 & OpenCV 4.12");
+                ImGui::BulletText("yaml-cpp / spdlog 1.15 / glm 0.9.9 / stb_image");
+            }
+
+            ImGui::Spacing();
+            if (ImGui::CollapsingHeader(TR("Resources"), ImGuiTreeNodeFlags_DefaultOpen))
+            {
+                if (UI::BeginKvTable("##about_res"))
+                {
+                    kvLink(TR("Repository"), ROBOTUI_APP_REPO_DISPLAY, ROBOTUI_APP_REPO_URL);
+                    kvLink(TR("Wiki"), ROBOTUI_APP_WIKI_DISPLAY, ROBOTUI_APP_WIKI_URL);
+                    UI::KvRow(TR("License"), TR(ROBOTUI_APP_LICENSE));
+                    ImGui::EndTable();
+                }
+            }
+
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::TextDisabled("%s", ROBOTUI_APP_COPYRIGHT);
+        }
+        ImGui::EndChild();
+
+        ImGui::Spacing();
+        if (ImGui::Button(TR("Close"), ImVec2(-1, buttonHeight)) && pOpen)
+            *pOpen = false;
+    }
+    ImGui::End();
+}
+
+// ----------------------------------------------------------------------------
+// 工作区文件定位与示例工程
+// ----------------------------------------------------------------------------
+// 按扩展名在当前项目目录中定位并打开对应的工作区文件
+bool Robot_UI_Layer::OpenWorkspaceFileByExt(const char* ext)
+{
+    if (!ext || !*ext)
+        return false;
+    namespace fs = std::filesystem;
+    std::string targetExt = ext;
+    for (char& c : targetExt)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+    const std::string entry = !m_NewProjectPath.empty() ? m_NewProjectPath : GetRobotPath();
+    if (entry.empty())
+        return false;
+    const fs::path entryPath = fs::u8path(entry);
+    const fs::path dir = entryPath.parent_path();
+    std::error_code ec;
+
+    auto utf8 = [](const fs::path& p) {
+        const auto u = p.u8string();
+        return std::string(u.begin(), u.end());
+    };
+
+    if (targetExt == ".rbt" && fs::is_regular_file(entryPath, ec))
+    {
+        OpenProjectFile(utf8(entryPath));
+        return true;
+    }
+
+    // 项目模型已打开时优先按模型中记录的相对路径查找目标文件
+    if (m_WorkspaceModel.IsOpen())
+    {
+        const project::Model& pm = m_WorkspaceModel.Project();
+        std::string rel;
+        if (targetExt == ".video")
+            rel = pm.VideoFile();
+        else if (targetExt == ".stream" && !pm.Streams().empty())
+            rel = pm.Streams().front().streamFile;
+        else if (!pm.Graphs().empty())
+        {
+            const auto& f = pm.Graphs().front().files;
+            if (targetExt == ".logic") rel = f.graph;
+            else if (targetExt == ".protocol") rel = !f.protocols.empty() ? f.protocols.front() : f.protocol;
+            else if (targetExt == ".input" && !f.inputs.empty()) rel = f.inputs.front();
+        }
+        if (!rel.empty())
+        {
+            const fs::path cand = dir / fs::u8path(rel);
+            if (fs::is_regular_file(cand, ec))
+            {
+                OpenProjectFile(utf8(cand));
+                return true;
+            }
+        }
+    }
+
+    // 模型未命中时遍历目录按扩展名匹配，并兼容.graph与.gamepad
+    for (const auto& de : fs::directory_iterator(dir, ec))
+    {
+        if (ec || !de.is_regular_file())
+            continue;
+        std::string e = FileService::PathToUtf8(de.path().extension());
+        for (char& c : e)
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (e == targetExt ||
+            (targetExt == ".logic" && e == ".graph") ||
+            (targetExt == ".input" && e == ".gamepad"))
+        {
+            OpenProjectFile(utf8(de.path()));
+            return true;
+        }
+    }
+    return false;
+}
+
+// 创建并写入内置Tutorial示例工程全套配置文件后打开该工作区
+bool Robot_UI_Layer::EnsureAndOpenTutorialWorkspace()
+{
+    namespace fs = std::filesystem;
+    const std::string curWs = !m_NewProjectPath.empty() ? m_NewProjectPath : GetRobotPath();
+    const fs::path dir = fs::u8path(FileManager::GetExeDir() + "..\\..\\..\\asset\\file\\Tutorial");
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    if (ec)
+        return false;
+
+    const fs::path rbtPath = dir / "Tutorial.rbt";
+    auto utf8 = [](const fs::path& p) {
+        const auto u = p.u8string();
+        return std::string(u.begin(), u.end());
+    };
+
+    // 切换前保存当前非教程工作区路径、文档会话与监视墙状态
+    if (!curWs.empty() && curWs.find("Tutorial.rbt") == std::string::npos)
+    {
+        m_PreTutorialWorkspace = curWs;
+        m_PreTutorialSession = m_Docs.CaptureSession();
+        m_PreTutorialMonitorWall = m_Windows.IsOpen("monitor_wall");
+    }
+
+    m_Docs.CloseAll();
+    m_Windows.Close("monitor_wall");
+
+    FileService::WriteText(rbtPath,
+        "project:\n"
+        "  name: Tutorial\n"
+        "  format: 5\n"
+        "  logic: Demo.logic\n"
+        "  video: Demo.video\n"
+        "  protocols: [Demo.protocol]\n"
+        "  inputs: [Demo.input]\n"
+        "  streams: [Demo.stream]\n");
+
+    FileService::WriteText(dir / "Demo.logic",
+        "nodes:\n"
+        "  - id: 1\n"
+        "    type: 44\n"
+        "    pos_x: 80\n"
+        "    pos_y: 140\n"
+        "    value: 0\n"
+        "    key_name: Demo.LSY\n"
+        "    op_mode: 0\n"
+        "    output_target: \"\"\n"
+        "    comm_index: 0\n"
+        "    global_var_id: -1\n"
+        "    param: [0, 0, 0, 0, 0, 0, 0, 0]\n"
+        "    mode_labels: []\n"
+        "    state_f: [0, 0, 0, 0]\n"
+        "    input_types: []\n"
+        "    output_types: [0]\n"
+        "  - id: 2\n"
+        "    type: 46\n"
+        "    pos_x: 420\n"
+        "    pos_y: 140\n"
+        "    value: 0\n"
+        "    key_name: \"\"\n"
+        "    op_mode: 0\n"
+        "    output_target: Demo.Motion.thrust\n"
+        "    comm_index: 0\n"
+        "    global_var_id: -1\n"
+        "    param: [0, 0, 0, 0, 0, 0, 0, 0]\n"
+        "    mode_labels: []\n"
+        "    state_f: [0, 0, 0, 0]\n"
+        "    input_types: [0]\n"
+        "    output_types: []\n"
+        "links:\n"
+        "  - id: 10\n"
+        "    from_node: 1\n"
+        "    from_pin: 0\n"
+        "    to_node: 2\n"
+        "    to_pin: 0\n"
+        "globals:\n"
+        "  - id: 0\n"
+        "    name: speed_scale\n"
+        "    value: 1.0\n"
+        "    type: 0\n"
+        "    visible: true\n"
+        "active_robot_mode: \"\"\n"
+        "active_gamepad_mode: \"\"\n"
+        "comm_refs:\n"
+        "  - 0\n");
+
+    FileService::WriteText(dir / "Demo.protocol",
+        "comm:\n"
+        "  link:\n"
+        "    transport: udp\n"
+        "    host: 127.0.0.1\n"
+        "    remote_port: 2200\n"
+        "    local_port: 0\n"
+        "    send_freq_hz: 50\n"
+        "    retry_count: 3\n"
+        "    connect_retry: 3\n"
+        "    send_retry: 1\n"
+        "  serial:\n"
+        "    com_port: \"\"\n"
+        "    baud_rate: 115200\n"
+        "    data_bits: 3\n"
+        "    stop_bits: 0\n"
+        "    parity: 0\n"
+        "  send:\n"
+        "    - name: Motion\n"
+        "      dir: TX\n"
+        "      enabled: true\n"
+        "      big_endian: false\n"
+        "      fields:\n"
+        "        - {name: header, type: bytes, source: fixed, value: [250, 175], visible: false}\n"
+        "        - {name: thrust, type: f32, source: writable, default: 0.0, unit: N, visible: true}\n"
+        "        - {name: crc, type: u16, source: computed, compute: crc16, cover: payload, visible: false}\n"
+        "  recv: []\n");
+
+    FileService::WriteText(dir / "Demo.input",
+        "input:\n"
+        "  name: Demo\n"
+        "  type: xbox\n"
+        "  device: xbox\n"
+        "  source:\n"
+        "    kind: auto\n"
+        "    index: 0\n"
+        "  axes:\n"
+        "    - {key: LSX}\n"
+        "    - {key: LSY}\n"
+        "    - {key: RSX}\n"
+        "    - {key: RSY}\n"
+        "    - {key: LT}\n"
+        "    - {key: RT}\n"
+        "  buttons:\n"
+        "    - {key: A}\n"
+        "    - {key: B}\n");
+
+    FileService::WriteText(dir / "Demo.stream",
+        "stream:\n"
+        "  name: Demo\n"
+        "  url: rtsp://127.0.0.1:8554/main.264\n"
+        "  transport: tcp\n"
+        "  latency_ms: 100\n"
+        "  retry: 2\n"
+        "  decoder: auto\n");
+
+    FileService::WriteText(dir / "Demo.video",
+        "video:\n"
+        "  nodes:\n"
+        "    - {id: 1, type: stream, stream: Demo, x: 60, y: 80}\n"
+        "    - {id: 2, type: sink, role: preview, name: main_view, x: 360, y: 80}\n"
+        "  links:\n"
+        "    - {from: 1, to: 2}\n");
+
+    m_Workspace.Open(utf8(rbtPath));
+    return true;
+}
+
+void Robot_UI_Layer::ShowOnboarding()
+{
+    if (m_Onboarding)
+        m_Onboarding->Start(0);
+}
+
+// ----------------------------------------------------------------------------
+// 系统目录与辅助操作
+// ----------------------------------------------------------------------------
+// 创建并打开exe同级logs目录，系统拉起失败时复制路径到剪贴板
 void Robot_UI_Layer::OpenLogFolder()
 {
-    char exePath[MAX_PATH] = {};
-    GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-    std::string dir(exePath);
-    const auto slash = dir.find_last_of('\\');
-    if (slash != std::string::npos) dir = dir.substr(0, slash);
-    dir += "\\logs";
+    wchar_t exePath[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    std::filesystem::path logDir = std::filesystem::path(exePath).parent_path() / L"logs";
     std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    // 先尝试打开目录；本机 shell 关联被拦截，失败时退而复制路径
-    std::string cmd = "cmd /c start \"\" \"" + dir + "\"";
-    const int rc = std::system(cmd.c_str());
-    if (rc == 0)
+    std::filesystem::create_directories(logDir, ec);
+    const auto u8 = logDir.u8string();
+    const std::string dirUtf8(u8.begin(), u8.end());
+    const HINSTANCE rc = ::ShellExecuteW(nullptr, L"open", logDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    // Win32 ShellExecuteW返回值大于32表示成功，失败时写入剪贴板兜底
+    if (reinterpret_cast<INT_PTR>(rc) > 32)
     {
-        WL_INFO_TAG("APP", "open log folder: {}", dir);
+        WL_INFO_TAG("APP", "open log folder: {}", dirUtf8);
         return;
     }
-    ImGui::SetClipboardText(dir.c_str());
-    WL_WARN_TAG("APP", "打开目录被系统拒绝（rc={}），已复制路径到剪贴板: {}", rc, dir);
+    ImGui::SetClipboardText(dirUtf8.c_str());
+    WL_WARN_TAG("APP", "打开目录被系统拒绝（rc={}），已复制路径到剪贴板: {}",
+        (long long)reinterpret_cast<INT_PTR>(rc), dirUtf8);
 }
 
-// 宿主面板的 Begin/End 平衡检查（Debug 定位用）
-static int g_HostStackBefore = 0;
-
-static const char* g_HostPanelName = nullptr;
-
-static void HostStackCheck(const char* name, bool begin)
-{
-    ImGuiContext* ctx = ImGui::GetCurrentContext();
-    if (!ctx) return;
-    if (begin)
-    {
-        g_HostPanelName = name;
-        g_HostStackBefore = ctx->CurrentWindowStack.Size;
-    }
-    else if (g_HostPanelName == name)
-    {
-        const int after = ctx->CurrentWindowStack.Size;
-        if (after != g_HostStackBefore)
-            WL_ERROR_TAG("APP", "WindowStackBalance host: '{}' {} -> {}", name, g_HostStackBefore, after);
-        g_HostPanelName = nullptr;
-    }
-}
-
-// 部件改名 → 改写所有配置里的同名引用（.rconfig 里的 robot/gamepad/graph）
-// 切换到某套配置：按名字选中 robot / gamepad / graph。
-// 通信集合仍由 graph 的 comm_refs 决定（现有 RobotStatus 同步逻辑负责推导）。
+// ----------------------------------------------------------------------------
+// 主渲染与帧更新
+// ----------------------------------------------------------------------------
+// 每帧 UI 渲染与主循环调度入口，依次处理待执行操作、快捷键、面板绘制、输入采集及插件更新
 void Robot_UI_Layer::OnUIRender()
 {
-    // 关窗阶段别再画：此时后续可能已在销毁 Vulkan/ImGui/面板数据，
-    // 再绘制会踩到已释放的 vector（表现为退出时 "vector subscript out of range"）
     if (GLFWwindow* win = Walnut::Application::Get().GetWindowHandle())
         if (glfwWindowShouldClose(win))
             return;
     ProcessPendingUiActions();
+    uitargets::BeginFrame();
     filepanel::BeginFocusFrame();
-    // 上一帧未被消费的剪贴板请求不能残留
     filepanel::ClipboardRequestRef() = filepanel::ClipboardRequest::None;
     filepanel::ClipboardTargetRef().clear();
     filepanel::ClipboardTextRef().clear();
     filepanel::ClipboardResultRef() = {};
+    // 依据上一帧面板焦点状态更新当前激活文档，确保本帧绘制前激活路径已就绪
     if (filepanel::HadFocusLastFrame())
         if (IFilePanel* focusedPanel = filepanel::Focused())
             if (focusedPanel->IsOpen())
                 m_Docs.SetActive(focusedPanel->PanelPath());
-    // 统一导航快捷键：Alt+Left / Alt+Right。文本输入时不抢键。
     {
         ImGuiIO& io = ImGui::GetIO();
         if (!io.WantTextInput && io.KeyAlt)
@@ -594,8 +1078,8 @@ void Robot_UI_Layer::OnUIRender()
             else if (ImGui::IsKeyPressed(ImGuiKey_RightArrow))
                 GoForward();
         }
-        // 常见第二套 Redo：Ctrl+Shift+Z；若用户已把 Redo 绑到该组合则走绑定，避免双触发
         {
+            // 当重做动作未绑定为 Ctrl+Shift+Z 时保留该默认组合键兜底触发，避免重复执行
             const ShortcutBinding& rb = m_ShortcutManager.GetBinding(ShortcutManager::ACT_REDO);
             const bool boundToAltRedo = rb.IsValid() && rb.key == ImGuiKey_Z &&
                 rb.ctrl && rb.shift && !rb.alt;
@@ -603,7 +1087,6 @@ void Robot_UI_Layer::OnUIRender()
                 ImGui::IsKeyPressed(ImGuiKey_Z))
                 Redo();
         }
-        // Undo/Redo 由 App 统一分发，快捷键与图标走同一个 Undo()/Redo()
         auto pressedBinding = [&](int action) {
             const ShortcutBinding& b = m_ShortcutManager.GetBinding(action);
             return b.IsValid() && io.KeyCtrl == b.ctrl && io.KeyShift == b.shift &&
@@ -616,7 +1099,7 @@ void Robot_UI_Layer::OnUIRender()
             else if (pressedBinding(ShortcutManager::ACT_REDO))
                 Redo();
         }
-        // 剪贴板统一入口：App 只负责识别和路由，具体选择仍由文档面板处理
+        // 在非录制、非输入且结构未锁定时向焦点文件面板派发剪贴板请求，兼容 Insert/Delete 组合键
         if (!m_ShortcutManager.IsCapturing() && !io.WantTextInput &&
             !filepanel::StructureLocked() && filepanel::HadFocusLastFrame() && io.KeyCtrl)
         {
@@ -638,14 +1121,12 @@ void Robot_UI_Layer::OnUIRender()
         }
     }
     if (std::getenv("ROBOTUI_MONITOR_WALL"))
-        m_MonitorWallOpen = true;   // 调试：强制打开监视墙
+        m_Windows.Open("monitor_wall", false);
     if (m_Sidebar)
         Walnut::Application::SetDockspaceLeftInset(m_Sidebar->VisibleWidth());
 
-    static bool s_SidebarDockBuilt = false;
     filepanel::SetStructureLocked(IsFlowRunning());
     CloseMissingFilePanels();
-    // 所有文档窗口统一从 DocumentManager 绘制；关闭只隐藏，保留复用
     for (IFilePanel* panel : m_Docs.Panels())
         if (panel && panel->IsOpen())
             panel->Draw(nullptr);
@@ -655,7 +1136,6 @@ void Robot_UI_Layer::OnUIRender()
             NotificationBus::Get().Post(result.ok ? NotificationBus::Level::Info
                 : NotificationBus::Level::Warning, result.message);
     }
-    // 统一自动保存：所有面板共用同一个调度器
     TickAsyncReload();
     filepanel::SetAutoSaveEnabled(m_UiState.autosave);
     filepanel::TickAutoSave();
@@ -675,16 +1155,15 @@ void Robot_UI_Layer::OnUIRender()
                     WL_INFO_TAG("NOTIFY", "{}", n.text);
             }
     }
-    // 统一保存事件：由编辑器发 DocumentChange，宿主一帧合并后按影响域应用
     std::vector<DocumentChange> docChanges;
     DocumentChange docChange;
     while (docevents::TakeSavedChange(docChange))
         docChanges.push_back(std::move(docChange));
     if (!docChanges.empty())
     {
+        // 联机运行期间暂存已保存的文档变更而不立即重载，待运行停止后再统一应用
         if (IsFlowRunning())
         {
-            // Live 中保存不改真实链路；停止后统一应用
             m_PendingDocChanges.insert(m_PendingDocChanges.end(),
                 std::make_move_iterator(docChanges.begin()),
                 std::make_move_iterator(docChanges.end()));
@@ -695,7 +1174,7 @@ void Robot_UI_Layer::OnUIRender()
         else if (!m_FileManager->GetRobotPath().empty())
             m_Workspace.Open(m_FileManager->GetRobotPath());
     }
-    // 驱动线程：ROBOTUI_DRIVE=host:port（无手柄环境再加 ROBOTUI_DRIVE_SINE=1）
+    // 由环境变量驱动的单次自动化推流入口，按配置启动本地预览并开启后台正弦信号注入线程
     if (const char* ep = std::getenv("ROBOTUI_DRIVE"))
     {
         static bool driveStarted = false;
@@ -706,8 +1185,6 @@ void Robot_UI_Layer::OnUIRender()
             if (pm.Load(m_NewProjectPath) && pm.LoadGraph(pm.ActiveGraph(), gb))
             {
                 driveStarted = true;
-                // 自动化：ROBOTUI_DRIVE_PREVIEW=1 走与“模拟”相同的预览路径，
-                // 只求值 logic（typed 协议不启动连接通道）。
                 const bool previewDrive = std::getenv("ROBOTUI_DRIVE_PREVIEW") != nullptr;
                 drive::StartNamed(gb.name, gb, ep, previewDrive);
                 if (previewDrive)
@@ -719,12 +1196,15 @@ void Robot_UI_Layer::OnUIRender()
                 if (std::getenv("ROBOTUI_DRIVE_SINE"))
                 {
                     m_DriveSineInjection = true;
+                    m_DriveSineStop = false;
+                    if (m_DriveSineThread.joinable())
+                        m_DriveSineThread.join();
                     const std::string pipeName = gb.name;
                     const std::string padName = gb.inputs.empty()
                         ? std::string() : (gb.inputs.front().name + ".");
-                    std::thread([pipeName, padName]() {
+                    m_DriveSineThread = std::thread([this, pipeName, padName]() {
                         const double t0 = (double)GetTickCount64() / 1000.0;
-                        while (!drive::RunningNames().empty())
+                        while (!m_DriveSineStop.load() && !drive::RunningNames().empty())
                         {
                             const double t = (double)GetTickCount64() / 1000.0 - t0;
                             const double s = std::sin(t * 2.0 * 3.14159265);
@@ -733,11 +1213,12 @@ void Robot_UI_Layer::OnUIRender()
                             drive::SetKeyNamed(pipeName, padName + "LB", (s > 0) ? 1.0 : 0.0);
                             std::this_thread::sleep_for(std::chrono::milliseconds(20));
                         }
-                        }).detach();
+                    });
                 }
             }
         }
     }
+    // 记录进入窗口与面板绘制前的 ImGui 窗口栈深度，用于帧尾校验是否存在未闭合的窗口泄漏
     static int enterStack = -1;
     {
         ImGuiContext* ctx = ImGui::GetCurrentContext();
@@ -745,38 +1226,23 @@ void Robot_UI_Layer::OnUIRender()
     }
     if (m_Sidebar && m_Sidebar->ConsumeFileOpen() && !m_Sidebar->SelectedFile().empty())
         OpenProjectFile(m_Sidebar->SelectedFile());
-    // ---- 重置布局：当场生效 ----
-    if (m_LayoutResetRequested)
-    {
-        m_LayoutResetRequested = false;
-        // 保留：左侧栏（常驻）、Terminal
-        // 关闭：其余宿主面板 + 所有插件窗口
-        m_OptionOpen = false;
-        m_MonitorWallOpen = false;
-        m_AboutOpen = false;
-        m_TerminalOpen = true;     // 终端保留
-        if (m_PluginMgr)
-            for (const auto& w : m_PluginMgr->GetWindowTitles())
-                m_PluginMgr->SetWindowOpen(w.c_str(), false);
-        WL_INFO_TAG("APP", "layout reset: sidebar + terminal kept, others closed");
-    }
-    // Option 只在“窗口获得焦点”或“正在录制快捷键”时暂停全局快捷键；
-    // 打开但焦点在画布时，快捷键应正常工作。
-    const bool optionFocused = m_OptionOpen && m_OptionPanel && m_OptionPanel->IsWindowFocused();
+    m_Windows.ProcessLayoutReset(m_Docs, m_PluginMgr.get());
+    const bool optionOpen = m_Windows.IsOpen("option");
+    const bool optionFocused = optionOpen && m_OptionPanel && m_OptionPanel->IsWindowFocused();
+    // 设置窗口失焦或关闭时终止快捷键录制并清理 ImGui 活动控件状态，防止按键捕获残留
     if (!optionFocused && m_OptionPanel && m_OptionPanel->IsCapturingShortcut())
         m_OptionPanel->CancelShortcutCapture();
     const bool capturingShortcut = m_OptionPanel && m_OptionPanel->IsCapturingShortcut();
     if (m_OptionPanel)
         m_ShortcutManager.SetCapturing(optionFocused || capturingShortcut);
     static bool s_OptionWasOpen = false;
-    if (!m_OptionOpen && s_OptionWasOpen && m_OptionPanel)
+    if (!optionOpen && s_OptionWasOpen && m_OptionPanel)
     {
         m_OptionPanel->CancelShortcutCapture();
         ImGui::ClearActiveID();
     }
-    s_OptionWasOpen = m_OptionOpen;
+    s_OptionWasOpen = optionOpen;
     m_ShortcutManager.Process();
-    // 全局编辑快捷键：优先给"当前聚焦的文件面板"，否则走工作区撤销
     if (!m_ShortcutManager.IsCapturing() &&
         ImGui::GetIO().KeyCtrl && !ImGui::GetIO().WantTextInput && !ImGui::IsAnyItemActive())
     {
@@ -784,172 +1250,35 @@ void Robot_UI_Layer::OnUIRender()
         const bool shift = ImGui::GetIO().KeyShift;
         if (fp && ImGui::IsKeyPressed(ImGuiKey_W))
             fp->Close();
-        // Ctrl+Shift+S：聚焦面板的"另存为"
         if (fp && shift && ImGui::IsKeyPressed(ImGuiKey_S))
             fp->SaveAs();
     }
-    // F2 请求：把侧栏切到 Robot Status（不再有独立窗口）
     if (m_RobotStatusOpen)
     {
         m_RobotStatusOpen = false;
         if (m_Sidebar)
             m_Sidebar->ShowView(Sidebar::View::RobotStatus);
     }
-    // 左侧固定栏（活动栏 + 资源管理器 / 扩展 / Robot Status / 窗口）
     if (m_Sidebar)
         m_Sidebar->Draw(nullptr);
     if (m_Sidebar)
         Walnut::Application::SetDockspaceLeftInset(m_Sidebar->VisibleWidth());
-    // ShortcutTrigger 的"触发即发送一帧"依赖旧连接池，已随 RobotStatus 移除；
-    // 新链路由 drive:: 按链接频率整帧发送，不再需要单帧触发。
-    auto* liveStreamMgr = m_ConfigManagers->GetLiveStreamManager();
-    // 手柄值不再由 mapper 轮询硬件：DeviceRegistry 采样 + GraphInput 编译后，
-    // 由下面的 InputRuntime 统一写入各 mapper（ApplyFields）。
-    // 设备注册表：GLFW 后端的采样必须在主线程做（XInput 后端在自己的线程里）
-    // 键盘 / GLFW 手柄的采样必须拿到主窗口（OnUIRender 里没有当前上下文）
     input::DeviceRegistry::SetMainWindow(Walnut::Application::Get().GetWindowHandle());
     input::DeviceRegistry::Get().PumpMainThread();
-    // 每帧唯一一次输入求值：编辑器、ChannelHub、插件都读同一份 InputFrame
     input::InputRuntime::Get().Tick();
-    // 字段值统一由 InputRuntime 求（唯一来源），分发给 .logic 文件窗口；
-    // 手柄面板（资产编辑器）在自己的 DrawInputMapper 里自取，不需要这里推。
     {
         std::map<std::string, float> fields;
         input::InputRuntime::Get().ApplyFirst(fields);
-        // 手柄/输入字段只用于 Inputs；协议遥测由 TelemetryStore 单独提供。
         for (auto& gf : m_GraphFiles)
             if (gf && gf->IsOpen())
                 gf->FeedFields(fields);
     }
 
-    if (m_AboutOpen)
-    {
-        ImGui::SetNextWindowSize(ImVec2(420, 420), ImGuiCond_FirstUseEver);
-        if (ImGui::Begin(TR("About"), &m_AboutOpen,
-            ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
-        {
-            ImVec2 windowSize = ImGui::GetWindowSize();
-            float buttonHeight = 30.0f;
-            float padding = 10.0f;
-            // ---- 内容区域（可滚动子区域）----
-            ImGui::BeginChild("AboutContent", ImVec2(0, windowSize.y - buttonHeight - padding * 3), false, ImGuiWindowFlags_AlwaysVerticalScrollbar);
-            {
-                // ---- 标题 & 版本 ----
-                ImGui::PushFont(ImGui::GetIO().Fonts->Fonts[0]);
-                ImGui::TextColored(ImVec4(0.3f, 0.7f, 1.0f, 1.0f), TR("Robot UI"));
-                ImGui::PopFont();
-                ImGui::SameLine();
-                ImGui::TextDisabled("%s", ROBOTUI_VERSION_DISPLAY);
-                ImGui::Spacing();
-                ImGui::Separator();
-                ImGui::Spacing();
-                // ---- 构建信息 ----
-                if (ImGui::CollapsingHeader(TR("Build"), ImGuiTreeNodeFlags_DefaultOpen))
-                {
-                    ImGui::Text("Version:    %s", ROBOTUI_VERSION_DISPLAY);
-#if defined(WL_DEBUG)
-                    ImGui::Text(TR("Config:     Debug"));
-#elif defined(WL_RELEASE)
-                    ImGui::Text(TR("Config:     Release"));
-#elif defined(WL_DIST)
-                    ImGui::Text(TR("Config:     Distribution"));
-#else
-                    ImGui::Text(TR("Config:     Unknown"));
-#endif
-                    ImGui::Text("Built:      %s %s", __DATE__, __TIME__);
-#ifdef _MSC_VER
-                    ImGui::Text("Compiler:   MSVC %d.%02d", _MSC_VER / 100, _MSC_VER % 100);
-#elif defined(__GNUC__)
-                    ImGui::Text("Compiler:   GCC %d.%d.%d", __GNUC__, __GNUC_MINOR__, __GNUC_PATCHLEVEL__);
-#elif defined(__clang__)
-                    ImGui::Text("Compiler:   Clang %d.%d.%d", __clang_major__, __clang_minor__, __clang_patchlevel__);
-#endif
-                    ImGui::Text(TR("Platform:   Windows x64"));
-                }
-                ImGui::Spacing();
-                // ---- 图形后端 ----
-                if (ImGui::CollapsingHeader(TR("Graphics")))
-                {
-                    ImGui::Text(TR("Backend:    Vulkan"));
-                    VkPhysicalDeviceProperties props = {};
-                    vkGetPhysicalDeviceProperties(Walnut::Application::GetPhysicalDevice(), &props);
-                    ImGui::Text("GPU:        %s", props.deviceName);
-                    ImGui::Text("Vulkan:     %d.%d.%d",
-                        VK_API_VERSION_MAJOR(props.apiVersion),
-                        VK_API_VERSION_MINOR(props.apiVersion),
-                        VK_API_VERSION_PATCH(props.apiVersion));
-                    ImGui::Text("Driver:     %d.%d.%d",
-                        VK_API_VERSION_MAJOR(props.driverVersion),
-                        VK_API_VERSION_MINOR(props.driverVersion),
-                        VK_API_VERSION_PATCH(props.driverVersion));
-                }
-                ImGui::Spacing();
-                // ---- 依赖与致谢 ----
-                if (ImGui::CollapsingHeader(TR("Third-Party")))
-                {
-                    ImGui::BulletText("Dear ImGui (docking branch)");
-                    ImGui::BulletText("ImPlot v0.16");
-                    ImGui::BulletText("imgui-node-editor");
-                    ImGui::BulletText("GLFW 3.x");
-                    ImGui::BulletText("Vulkan SDK");
-                    ImGui::BulletText("yaml-cpp");
-                    ImGui::BulletText("spdlog");
-                    ImGui::BulletText("glm");
-                    ImGui::BulletText("stb_image");
-                    ImGui::BulletText("Walnut (application framework)");
-                    ImGui::BulletText("ImTerm (terminal emulator)");
-                }
-                ImGui::Spacing();
-                // ---- 资源链接 ----
-                if (ImGui::CollapsingHeader(TR("Resources")))
-                {
-                    ImGui::Text(TR("Wiki: "));
-                    ImGui::SameLine();
-                    ImGui::TextColored(ImVec4(0.3f, 0.7f, 1.0f, 1.0f), "github.com/ShouKL/Robot-UI/wiki");
-                    if (ImGui::IsItemHovered())
-                    {
-                        ImGui::SetTooltip("Click to open in browser");
-                        if (ImGui::IsMouseClicked(0))
-                            ShellExecuteA(nullptr, "open", "https://github.com/ShouKL/Robot-UI/wiki/README.md", nullptr, nullptr, SW_SHOWNORMAL);
-                    }
-                }
-                ImGui::Spacing();
-                ImGui::Separator();
-                ImGui::TextDisabled("(c) 2025-2026  Robot UI Team");
-            }
-            ImGui::EndChild();
-            // ---- 底部固定 Close 按钮 ----
-            ImGui::SetCursorPosY(windowSize.y - buttonHeight - padding);
-            if (ImGui::Button(TR("Close"), ImVec2(-1, buttonHeight)))
-                m_AboutOpen = false;
-        }
-        ImGui::End();
-    }
-    if (m_OptionOpen && m_OptionPanel) {
-        DockHostPanelOnce();
-        HostStackCheck("Options", true);
-        m_OptionPanel->DrawOptionPanel(&m_OptionOpen);
-        HostStackCheck("Options", false);
-
-    }
-    // ---- MonitorWallPanel 必须在 Status 前运行（Update 检测错误 → 自动重连 → Status UI 即时反映） ----
-    if (m_MonitorWallOpen && m_MonitorWall)
-    {
-        if (std::getenv("ROBOTUI_MONITOR_WALL"))
-            ImGui::SetNextWindowFocus();
-        {
-            auto* lsm = m_ConfigManagers ? m_ConfigManagers->GetLiveStreamManager() : nullptr;
-            m_MonitorWall->SetActiveStreamIndex(lsm ? lsm->GetSelectedIndex() : 0);
-        }
-        DockHostPanelOnce();
-        HostStackCheck("MonitorWallPanel", true);
-        m_MonitorWall->Draw(&m_MonitorWallOpen);
-        HostStackCheck("MonitorWallPanel", false);
-    }
-    // ---- LiveStream TCP 意外断连自动重连（不受 MonitorWallPanel 开关影响） ----
+    m_Windows.DrawAll();
     {
         auto* lsm = m_ConfigManagers->GetLiveStreamManager();
         if (lsm) {
+            // 每帧巡检实时流设备状态，检测到非预期断开时按预设重试次数自动触发重连
             for (int i = 0; i < lsm->GetItemCount(); ++i) {
                 auto* s = lsm->GetDeviceByIndex(i);
                 if (s && s->IsUnexpectedDisconnect()) {
@@ -959,22 +1288,6 @@ void Robot_UI_Layer::OnUIRender()
             }
         }
     }
-    // Robot Status 现在嵌在左侧固定栏里绘制（见 Sidebar 的第三个图标）
-    // Terminal / Output (merged into one panel)
-    if (m_TerminalPanel)
-    {
-        DockHostPanelOnce();
-        HostStackCheck("Terminal", true);
-        m_TerminalPanel->Draw(&m_TerminalOpen);
-        HostStackCheck("Terminal", false);
-    }
-    // 机器人配置集合（一套 = robot + gamepad + graph）
-    // 已移除独立窗口：切换"当前链路"改在资源管理器里点链路（单击设为当前，双击打开图）
-    // ---- 收纳盒记忆：关掉盒子 → 里面窗口全关；再打开 → 复原 ----
-    static int  toolboxRestoreGrace = 0;       // 复原后的宽限帧数
-    static bool toolboxLayoutRestored = false;   // 本次打开是否已重建布局
-    static std::set<std::string> toolboxDockRequested;
-    // 基线对比：多出来的窗口就是没闭合的那个
     if (ImGuiContext* ctx = ImGui::GetCurrentContext())
     {
         if (enterStack >= 0 && ctx->CurrentWindowStack.Size > enterStack)
@@ -988,7 +1301,6 @@ void Robot_UI_Layer::OnUIRender()
             }
         }
     }
-    // ---- 插件系统渲染 ----
     if (m_RuntimePanel)
     {
         if (m_RobotState)
@@ -999,124 +1311,31 @@ void Robot_UI_Layer::OnUIRender()
     }
     if (m_PluginMgr)
     {
-        // 调试：5s 停用（验证真正卸载），9s 重新启用
-        if (!m_UnloadTestName.empty())
-        {
-            const double t = glfwGetTime() - m_UnloadTestStart;
-            if (!m_UnloadTestDone && t > 5.0)
-            {
-                m_UnloadTestDone = true;
-                m_PluginMgr->DisablePlugin(m_UnloadTestName);
-                WL_INFO_TAG("PLUGIN", "unload test: disabled '{}'", m_UnloadTestName);
-            }
-            else if (m_UnloadTestDone && !m_UnloadTestEnabled && t > 9.0)
-            {
-                m_UnloadTestEnabled = true;
-                m_PluginMgr->EnablePlugin(m_UnloadTestName);
-                WL_INFO_TAG("PLUGIN", "unload test: re-enabled '{}'", m_UnloadTestName);
-            }
-        }
         m_PluginMgr->OnUpdate(ImGui::GetIO().DeltaTime);
         protocol_runtime::Manager::Get().Tick(ImGui::GetIO().DeltaTime);
         m_PluginMgr->OnUIRender();
     }
-    // 扩展详情窗口（从侧栏扩展列表点开）
-    if (m_ExtensionDetailOpen && m_ExtensionDetail)
-    {
-        m_ExtensionDetail->Draw(&m_ExtensionDetailOpen);
-    }
-    // 未被任何面板消费的剪贴板请求不能跨帧残留
+    if (m_Onboarding)
+        m_Onboarding->Draw(ImGui::GetIO().DeltaTime);
     filepanel::ClipboardRequestRef() = filepanel::ClipboardRequest::None;
     filepanel::ClipboardTargetRef().clear();
     filepanel::ClipboardTextRef().clear();
 }
 
-// --- Entry Point ---
-// 标题栏工具栏的小图标（矢量绘制，无纹理依赖）
-//   kind: 0=新建 1=打开 2=保存
-// 标题栏工具栏的小图标（矢量绘制，模仿 codicon 风格，不依赖纹理）
-//   kind: 0=新建 1=打开 2=保存 3=回退 4=前进 5=撤销 6=重做
-static bool TitlebarIconButton(const char* id, int kind, const char* tooltip, bool enabled = true)
-{
-    ImGui::PushID(id);
-    const float box = 22.0f;
-    const ImVec2 min = ImGui::GetCursorScreenPos();
-    bool clicked = false;
-    if (enabled)
-        clicked = ImGui::InvisibleButton("##tb", ImVec2(box, 18.0f));
-    else
-        ImGui::Dummy(ImVec2(box, 18.0f));
-    const bool hovered = enabled && ImGui::IsItemHovered();
-    const ImVec2 max = ImGui::GetItemRectMax();
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    const ImU32 col = !enabled ? IM_COL32(105, 105, 105, 255)
-        : (hovered ? IM_COL32(238, 238, 238, 255) : IM_COL32(185, 185, 185, 255));
-    if (hovered)
-        dl->AddRectFilled(min, max, IM_COL32(255, 255, 255, 24), 3.0f);
-    const float cx = (min.x + max.x) * 0.5f;
-    const float cy = (min.y + max.y) * 0.5f;
-    const float r = 5.5f;
-    switch (kind)
-    {
-    case 0:   // 新建：加号
-        dl->AddLine(ImVec2(cx - r, cy), ImVec2(cx + r, cy), col, 1.4f);
-        dl->AddLine(ImVec2(cx, cy - r), ImVec2(cx, cy + r), col, 1.4f);
-        break;
-    case 1:   // 打开：文件夹
-        dl->AddRect(ImVec2(cx - r, cy - r + 1.5f), ImVec2(cx + r, cy + r - 1.0f), col, 1.5f, 0, 1.3f);
-        dl->AddLine(ImVec2(cx - r, cy - r + 1.5f), ImVec2(cx - r + 3.0f, cy - r - 2.0f), col, 1.3f);
-        break;
-    case 2:   // 保存：软盘
-        dl->AddRect(ImVec2(cx - r, cy - r), ImVec2(cx + r, cy + r), col, 1.0f, 0, 1.3f);
-        dl->AddRectFilled(ImVec2(cx - 2.0f, cy - r), ImVec2(cx + 2.0f, cy - 1.0f), col, 0.5f);
-        dl->AddRect(ImVec2(cx - 3.0f, cy + 1.0f), ImVec2(cx + 3.0f, cy + r), col, 0.5f);
-        break;
-    case 3:   // 回退：左箭头
-        dl->AddLine(ImVec2(cx + r, cy), ImVec2(cx - r + 1.0f, cy), col, 1.4f);
-        dl->AddLine(ImVec2(cx - r + 1.0f, cy), ImVec2(cx - r + 4.0f, cy - 3.0f), col, 1.4f);
-        dl->AddLine(ImVec2(cx - r + 1.0f, cy), ImVec2(cx - r + 4.0f, cy + 3.0f), col, 1.4f);
-        break;
-    case 4:   // 前进：右箭头
-        dl->AddLine(ImVec2(cx - r, cy), ImVec2(cx + r - 1.0f, cy), col, 1.4f);
-        dl->AddLine(ImVec2(cx + r - 1.0f, cy), ImVec2(cx + r - 4.0f, cy - 3.0f), col, 1.4f);
-        dl->AddLine(ImVec2(cx + r - 1.0f, cy), ImVec2(cx + r - 4.0f, cy + 3.0f), col, 1.4f);
-        break;
-    case 5:   // 撤销：向左上方弯的箭头
-        dl->PathClear();
-        dl->PathArcTo(ImVec2(cx, cy + 1.0f), r - 1.0f, 3.14159f, 4.71239f, 12);
-        dl->PathStroke(col, 0, 1.4f);
-        dl->AddLine(ImVec2(cx - r + 1.0f, cy + 1.0f), ImVec2(cx - r + 1.0f, cy - 3.0f), col, 1.4f);
-        dl->AddLine(ImVec2(cx - r + 1.0f, cy + 1.0f), ImVec2(cx - r + 4.0f, cy + 1.0f), col, 1.4f);
-        break;
-    default:  // 重做：向右上方弯的箭头
-        dl->PathClear();
-        dl->PathArcTo(ImVec2(cx, cy + 1.0f), r - 1.0f, 3.14159f, 1.5708f, 12);
-        dl->PathStroke(col, 0, 1.4f);
-        dl->AddLine(ImVec2(cx + r - 1.0f, cy + 1.0f), ImVec2(cx + r - 1.0f, cy - 3.0f), col, 1.4f);
-        dl->AddLine(ImVec2(cx + r - 1.0f, cy + 1.0f), ImVec2(cx + r - 4.0f, cy + 1.0f), col, 1.4f);
-        break;
-    }
-    if (hovered && tooltip)
-    {
-        ImGui::BeginTooltip();
-        ImGui::TextUnformatted(TR(tooltip));
-        ImGui::EndTooltip();
-    }
-    ImGui::PopID();
-    return clicked;
-}
-
-// 用 Codicon 纹理画的工具栏按钮（与侧栏图标同一套光栅化流程）
+// ----------------------------------------------------------------------------
+// 标题栏按钮与程序入口
+// ----------------------------------------------------------------------------
+// 绘制自定义标题栏图标按钮，无图标时回退为文本居中显示并处理禁用态与高亮提示
 static bool TitlebarImageButton(const char* id, Walnut::Image* icon, const char* tooltip, bool enabled = true, const char* fallback = nullptr, bool active = false, float iconSize = 14.0f)
 {
     ImGui::PushID(id);
     const ImVec2 min = ImGui::GetCursorScreenPos();
     bool clicked = false;
+    // 禁用态使用 Dummy 占位而非 InvisibleButton，保留布局矩形并避免触发点击交互
     if (enabled)
         clicked = ImGui::InvisibleButton("##tb", ImVec2(22.0f, 18.0f));
     else
         ImGui::Dummy(ImVec2(22.0f, 18.0f));
-    // 禁用状态也要能悬浮出名字：hovered 不与 enabled 绑定
     const bool hovered = ImGui::IsItemHovered();
     const ImVec2 max = ImGui::GetItemRectMax();
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -1124,7 +1343,6 @@ static bool TitlebarImageButton(const char* id, Walnut::Image* icon, const char*
         dl->AddRectFilled(min, max, UI::Color::Accent(), 3.0f);
     else if (hovered)
         dl->AddRectFilled(min, max, IM_COL32(255, 255, 255, 28), 3.0f);
-    // 可用时亮一些（与侧栏图标接近），不可用时压暗
     const ImU32 tint = active ? IM_COL32(255, 255, 255, 255)
         : (!enabled ? (hovered ? IM_COL32(150, 150, 150, 255) : IM_COL32(110, 110, 110, 255))
             : (hovered ? IM_COL32(245, 245, 245, 255) : IM_COL32(215, 215, 215, 255)));
@@ -1148,11 +1366,11 @@ static bool TitlebarImageButton(const char* id, Walnut::Image* icon, const char*
     return clicked;
 }
 
+// 应用程序创建入口，优先处理无头诊断环境变量后初始化窗口规格并绑定标题栏与菜单栏回调
 Walnut::Application* Walnut::CreateApplication(int argc, char** argv)
 {
     Walnut::Log::Init();
-    // R2 迁移工具（无界面）：ROBOTUI_STREAM_MIGRATE=<in.stream>|<out.stream>
-    // 打开旧 .stream → 按新格式写回，用于批量迁移与回归验证。
+    // 检测到流配置迁移环境变量时执行单次加载保存测试并立即退出进程，不进入 GUI 主循环
     if (const char* migrate = std::getenv("ROBOTUI_STREAM_MIGRATE"))
     {
         const std::string spec(migrate);
@@ -1172,8 +1390,7 @@ Walnut::Application* Walnut::CreateApplication(int argc, char** argv)
             std::exit(ok ? 0 : 1);
         }
     }
-    // R3 视频图工具（无界面）：ROBOTUI_VIDEO_TEST=<graph.video>[|<streams dir>]
-    // 加 ROBOTUI_VIDEO_TEST_RUN=1 会真的启动 3 秒并打印每个 sink 的帧数。
+    // 检测到视频测试环境变量时离线验证 YAML 往返解析、管线展开及可选运行时推流后直接退出
     if (const char* vt = std::getenv("ROBOTUI_VIDEO_TEST"))
     {
         const std::string spec(vt);
@@ -1181,13 +1398,12 @@ Walnut::Application* Walnut::CreateApplication(int argc, char** argv)
         const std::string file = bar == std::string::npos ? spec : spec.substr(0, bar);
         std::string dir = bar == std::string::npos ? std::string() : spec.substr(bar + 1);
         if (dir.empty())
-            dir = std::filesystem::u8path(file).parent_path().string();
+            dir = FileService::PathToUtf8(std::filesystem::u8path(file).parent_path());
         VideoGraph graph;
         std::vector<std::string> errors;
         bool ok = graph.LoadFile(file, &errors);
         if (ok)
         {
-            // 序列化往返：ToText → LoadFromText 后节点/连线数必须一致
             VideoGraph round;
             std::vector<std::string> rerr;
             const bool rt = round.LoadFromText(graph.ToText(), &rerr);
@@ -1202,16 +1418,17 @@ Walnut::Application* Walnut::CreateApplication(int argc, char** argv)
         {
             if (n.type != VideoNodeType::Stream)
                 continue;
-            const auto sp = std::filesystem::u8path(dir) / (n.stream + ".stream");
+            const auto sp = std::filesystem::u8path(dir) / std::filesystem::u8path(n.stream + ".stream");
+            const std::string spUtf8 = FileService::PathToUtf8(sp);
             LiveStream ls;
-            if (LoadStreamFile(sp.string(), ls))
+            if (LoadStreamFile(spUtf8, ls))
             {
                 std::snprintf(ls.name, sizeof(ls.name), "%s", n.stream.c_str());
                 streams[n.stream] = ls;
             }
             else
             {
-                errors.push_back("加载 .stream 失败: " + sp.string());
+                errors.push_back("加载 .stream 失败: " + spUtf8);
             }
         }
         std::string pipeline;
@@ -1243,11 +1460,10 @@ Walnut::Application* Walnut::CreateApplication(int argc, char** argv)
         std::fflush(stdout);
         std::exit(ok ? 0 : 1);
     }
-    // 双击 .rbt（或命令行）时第一个参数即工程入口
     if (argc > 1 && argv && argv[1] && argv[1][0])
         g_StartupProjectPath = argv[1];
     Walnut::ApplicationSpecification spec;
-    spec.Name = "Robot UI";
+    spec.Name = ROBOTUI_APP_NAME;
     spec.Version = ROBOTUI_VERSION_DISPLAY;
     spec.CustomTitlebar = true;
     spec.CenterWindow = true;
@@ -1256,8 +1472,9 @@ Walnut::Application* Walnut::CreateApplication(int argc, char** argv)
     WL_INFO_TAG("APP", "Robot UI application created");
     std::shared_ptr<Robot_UI_Layer> uiLayer = std::make_shared<Robot_UI_Layer>();
     app->PushLayer(uiLayer);
+    // 绑定应用关闭回调释放标题栏图标资源，确保主层资源在应用关闭流程中及时清理
     app->SetShutdownCallback([uiLayer]() { uiLayer->ReleaseTitlebarIcons(); });
-    // 标题栏第二行：回退/前进 | 新建/打开/保存 | 撤销/重做（工具栏图标行）
+    // 绘制标题栏快捷工具按钮并汇总区域及悬停状态，供框架判定标题栏拖拽与交互命中
     app->SetTitlebarIconsCallback([uiLayer]() {
         bool hovered = false;
         auto shortcutTip = [uiLayer](const char* base, int action) {
@@ -1280,34 +1497,41 @@ Walnut::Application* Walnut::CreateApplication(int argc, char** argv)
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(2.0f, 0.0f));
         if (TitlebarImageButton("back", uiLayer->ToolbarIcon(0), "回退", uiLayer->CanGoBack()))
             uiLayer->GoBack();
+        uitargets::UnionLastItem("titlebar.fileops");
         hovered = hovered || ImGui::IsItemHovered();
         ImGui::SameLine();
         if (TitlebarImageButton("fwd", uiLayer->ToolbarIcon(1), "前进", uiLayer->CanGoForward()))
             uiLayer->GoForward();
+        uitargets::UnionLastItem("titlebar.fileops");
         hovered = hovered || ImGui::IsItemHovered();
         ImGui::SameLine();
         ImGui::Dummy(ImVec2(6.0f, 18.0f));
         ImGui::SameLine();
         if (TitlebarImageButton("new", uiLayer->ToolbarIcon(6), tipNew.c_str()))
             uiLayer->FileNew();
+        uitargets::UnionLastItem("titlebar.fileops");
         hovered = hovered || ImGui::IsItemHovered();
         ImGui::SameLine();
         if (TitlebarImageButton("open", uiLayer->ToolbarIcon(2), tipOpen.c_str()))
             uiLayer->FileOpen();
+        uitargets::UnionLastItem("titlebar.fileops");
         hovered = hovered || ImGui::IsItemHovered();
         ImGui::SameLine();
         if (TitlebarImageButton("save", uiLayer->ToolbarIcon(3), tipSave.c_str()))
             uiLayer->FileSave();
+        uitargets::UnionLastItem("titlebar.fileops");
         hovered = hovered || ImGui::IsItemHovered();
         ImGui::SameLine();
         ImGui::Dummy(ImVec2(6.0f, 18.0f));
         ImGui::SameLine();
         if (TitlebarImageButton("undo", uiLayer->ToolbarIcon(4), tipUndo.c_str(), canUndoAny()))
             undoAny();
+        uitargets::UnionLastItem("titlebar.fileops");
         hovered = hovered || ImGui::IsItemHovered();
         ImGui::SameLine();
         if (TitlebarImageButton("redo", uiLayer->ToolbarIcon(5), tipRedo.c_str(), canRedoAny()))
             redoAny();
+        uitargets::UnionLastItem("titlebar.fileops");
         hovered = hovered || ImGui::IsItemHovered();
         ImGui::SameLine();
         ImGui::Dummy(ImVec2(6.0f, 18.0f));
@@ -1317,6 +1541,8 @@ Walnut::Application* Walnut::CreateApplication(int argc, char** argv)
             simRunning ? "停止本地预览" : "本地预览（不发送数据）", true,
             simRunning ? "停止" : "预览"))
             uiLayer->ToggleSimulate();
+        uitargets::SetLastItem("titlebar.preview");
+        uitargets::UnionLastItem("titlebar.run");
         hovered = hovered || ImGui::IsItemHovered();
         ImGui::SameLine();
         const bool flowRunning = uiLayer->IsFlowRunning();
@@ -1324,6 +1550,8 @@ Walnut::Application* Walnut::CreateApplication(int argc, char** argv)
             flowRunning ? "停止联机运行" : "联机运行（真实连接 + 工程视频图）", true,
             flowRunning ? "停止" : "联机"))
             uiLayer->ToggleVideoRun();
+        uitargets::SetLastItem("titlebar.live");
+        uitargets::UnionLastItem("titlebar.run");
         hovered = hovered || ImGui::IsItemHovered();
         ImGui::SameLine();
         ImGui::Dummy(ImVec2(6.0f, 18.0f));
@@ -1333,11 +1561,13 @@ Walnut::Application* Walnut::CreateApplication(int argc, char** argv)
             if (TitlebarImageButton("yaml", uiLayer->ToolbarIcon(10),
                 "所有文件显示/隐藏 YAML", true, nullptr, on, 17.0f))
                 uiLayer->SetAllYamlVisible(!on);
+            uitargets::UnionLastItem("titlebar.run");
             hovered = hovered || ImGui::IsItemHovered();
         }
         ImGui::PopStyleVar(2);
         return hovered;
         });
+    // 构建顶层菜单栏并将折叠菜单项边界并入 titlebar.menu 目标区域以配合自定义标题栏布局
     app->SetMenubarCallback([app, uiLayer]()
         {
             const ShortcutManager& sm = uiLayer->GetShortcutManager();
@@ -1369,6 +1599,7 @@ Walnut::Application* Walnut::CreateApplication(int argc, char** argv)
                 {
                     uiLayer->FileSaveAs();
                 }
+                // 仅当存在待应用文档变更且联机流程未运行时才开放菜单项供手动立即应用
                 if (uiLayer->PendingDocumentChangeCount() > 0)
                 {
                     ImGui::Separator();
@@ -1385,6 +1616,7 @@ Walnut::Application* Walnut::CreateApplication(int argc, char** argv)
                     const auto& recentFiles = uiLayer->GetFileManager()->GetRecentFiles();
                     for (const auto& f : recentFiles)
                     {
+                        // 同时兼容正斜杠与反斜杠路径分隔符提取文件名，避免跨平台路径格式差异
                         size_t slash = f.find_last_of("\\/");
                         std::string label = (slash != std::string::npos) ? f.substr(slash + 1) : f;
                         ImGui::PushID(idx++);
@@ -1417,10 +1649,15 @@ Walnut::Application* Walnut::CreateApplication(int argc, char** argv)
                 }
                 ImGui::EndMenu();
             }
+            else
+            {
+                uitargets::UnionLastItem("titlebar.menu");
+            }
             if (ImGui::BeginMenu(TR("Edit")))
             {
                 if (ImGui::MenuItem(TR("Undo"), hUndo.c_str()))
                 {
+                    // 存在焦点文件面板时仅转发至该面板的撤销重做，无焦点面板时才回退至应用级操作
                     if (IFilePanel* fp = filepanel::Focused()) { if (fp->CanUndo()) fp->Undo(); }
                     else uiLayer->Undo();
                 }
@@ -1430,6 +1667,10 @@ Walnut::Application* Walnut::CreateApplication(int argc, char** argv)
                     else uiLayer->Redo();
                 }
                 ImGui::EndMenu();
+            }
+            else
+            {
+                uitargets::UnionLastItem("titlebar.menu");
             }
             if (ImGui::BeginMenu(TR("Tool")))
             {
@@ -1456,16 +1697,27 @@ Walnut::Application* Walnut::CreateApplication(int argc, char** argv)
                     uiLayer->StartVideoGraph();
                 }
                 if (ImGui::MenuItem(TR("Monitor Wall"), hMonitor.c_str()))
-                    uiLayer->GetShowMonitorWall() = true;
+                    uiLayer->ShowMonitorWall();
                 ImGui::EndMenu();
+            }
+            else
+            {
+                uitargets::UnionLastItem("titlebar.menu");
             }
             if (ImGui::BeginMenu(TR("Help")))
             {
+                if (ImGui::MenuItem("新手引导"))
+                    uiLayer->ShowOnboarding();
+                ImGui::Separator();
                 if (ImGui::MenuItem(TR("About"), hAbout.c_str()))
                 {
                     uiLayer->ShowAbout();
                 }
                 ImGui::EndMenu();
+            }
+            else
+            {
+                uitargets::UnionLastItem("titlebar.menu");
             }
         });
     return app;

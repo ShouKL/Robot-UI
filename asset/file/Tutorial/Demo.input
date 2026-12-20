@@ -1,0 +1,17 @@
+input:
+  name: Demo
+  type: xbox
+  device: xbox
+  source:
+    kind: auto
+    index: 0
+  axes:
+    - {key: LSX}
+    - {key: LSY}
+    - {key: RSX}
+    - {key: RSY}
+    - {key: LT}
+    - {key: RT}
+  buttons:
+    - {key: A}
+    - {key: B}

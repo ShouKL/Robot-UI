@@ -27,8 +27,15 @@ workspace "RobotUI-Plugins"
    -- bin-int/<cfg>-<system>-<arch>/<name>  中间文件
    outputdir = "%{cfg.buildcfg}-%{cfg.system}-%{cfg.architecture}"
 
-   -- 插件编译时写入的宿主版本，必须与 Robot-UI/src/core/Core.h 的 ROBOTUI_VERSION 一致
-   pluginHostVersion = "1.0.0"
+   -- 插件编译时写入的宿主版本：直接从 Robot-UI/src/core/Version.h 解析，避免两处不同步
+   local function readHostVersion()
+      local f = io.open(path.getabsolute("../Robot-UI/src/core/Version.h"), "r")
+      if not f then return "3.0.1" end
+      local content = f:read("*a")
+      f:close()
+      return content:match('#define%s+ROBOTUI_VERSION%s+"([^"]+)"') or "3.0.1"
+   end
+   pluginHostVersion = readHostVersion()
 
    include "deps/premake-deps.lua"
 

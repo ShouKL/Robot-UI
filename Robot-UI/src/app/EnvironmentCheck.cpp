@@ -1,8 +1,18 @@
-#include "EnvironmentCheck.h"
+// ============================================================================
+// File   : Robot-UI/src/app/EnvironmentCheck.cpp
+// Module : App / Diagnostics
+// Brief  : 实现启动期 Vulkan、GStreamer、工作区及工程配置文件的诊断检查
+// Details:
+//   - 实现 Report::HasBlocking 与 Report::Count 统计各等级诊断项与阻塞状态
+//   - 通过 CheckVulkan 与 CheckGStreamer 检测显卡设备、必需插件及硬解支持
+//   - 校验工作区可写性与空间、kernel 配置解析及工程完整性并输出汇总日志
+// ============================================================================
+#include "app/EnvironmentCheck.h"
+#include "platform/FileService.h"
 
 #include "Walnut/Application.h"
 #include "Walnut/Core/Log.h"
-#include "..\model\Project.h"
+#include "model/ProjectModel.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -17,6 +27,10 @@ namespace fs = std::filesystem;
 
 namespace envcheck
 {
+    // ----------------------------------------------------------------------------
+    // 诊断报告查询方法
+    // ----------------------------------------------------------------------------
+    // 检查报告中是否存在阻塞运行的 Error 级别条目
     bool Report::HasBlocking() const
     {
         for (const auto& i : items)
@@ -33,6 +47,9 @@ namespace envcheck
         return n;
     }
 
+    // ----------------------------------------------------------------------------
+    // 分项环境检查实现
+    // ----------------------------------------------------------------------------
     namespace
     {
         void Add(Report& r, const char* id, const char* title, Level level, bool blocking,
@@ -48,16 +65,19 @@ namespace envcheck
             r.items.push_back(item);
         }
 
+        // 查询 GStreamer 注册表中是否存在指定名称的元素工厂
         bool HasFactory(const char* name)
         {
             GstRegistry* reg = gst_registry_get();
             if (!reg) return false;
             GstPluginFeature* f = gst_registry_find_feature(reg, name, GST_TYPE_ELEMENT_FACTORY);
             if (!f) return false;
+            // gst_registry_find_feature 返回对象须调用 gst_object_unref 释放
             gst_object_unref(f);
             return true;
         }
 
+        // 检测可用的 Vulkan 物理设备并记录显卡名称与驱动版本号
         void CheckVulkan(Report& r)
         {
             VkPhysicalDevice dev = Walnut::Application::GetPhysicalDevice();
@@ -78,9 +98,11 @@ namespace envcheck
             Add(r, "vulkan", "Vulkan", Level::Info, false, buf);
         }
 
+        // 初始化 GStreamer 并核查必需媒体插件及硬件 H.264 解码器
         void CheckGStreamer(Report& r)
         {
             GError* err = nullptr;
+            // gst_init_check 探测失败时需手动通过 g_error_free 释放错误信息
             if (!gst_init_check(nullptr, nullptr, &err))
             {
                 std::string msg = err ? err->message : "gst_init 失败";
@@ -89,7 +111,10 @@ namespace envcheck
                     "检查 GStreamer 安装和 PATH / GST_PLUGIN_PATH");
                 return;
             }
-            Add(r, "gstreamer", "GStreamer", Level::Info, false, gst_version_string());
+            gchar* gstVer = gst_version_string();
+            Add(r, "gstreamer", "GStreamer", Level::Info, false, gstVer ? gstVer : "");
+            // gst_version_string 返回 GLib 堆字符串须调用 g_free 释放
+            g_free(gstVer);
 
             const char* required[] = {
                 "rtspsrc", "rtph264depay", "h264parse", "videoconvert",
@@ -117,9 +142,11 @@ namespace envcheck
                 Add(r, "gstreamer.hw", "Hardware decoder", Level::Info, false, found);
         }
 
+        // 校验工作区目录存在性、缓存目录写入权限及磁盘可用空间
         void CheckWorkspace(Report& r, const std::string& root)
         {
             std::error_code ec;
+            // 使用 fs::u8path 解析 UTF-8 路径以兼容含非 ASCII 字符的目录
             if (root.empty() || !fs::is_directory(fs::u8path(root), ec))
             {
                 Add(r, "workspace", "Workspace", Level::Warning, false,
@@ -135,14 +162,15 @@ namespace envcheck
             }
             if (!fs::exists(probe, ec))
                 Add(r, "workspace.write", "Workspace write", Level::Warning, false,
-                    ".cache 不可写: " + cache.string(), "检查目录权限或杀毒软件");
+                    ".cache 不可写: " + FileService::PathToUtf8(cache), "检查目录权限或杀毒软件");
             else
             {
                 fs::remove(probe, ec);
-                Add(r, "workspace.write", "Workspace write", Level::Info, false, cache.string());
+                Add(r, "workspace.write", "Workspace write", Level::Info, false, FileService::PathToUtf8(cache));
             }
 
             ULARGE_INTEGER freeBytes{};
+            // 调用宽字符 Win32 接口 GetDiskFreeSpaceExW 查询磁盘剩余容量
             if (GetDiskFreeSpaceExW(fs::u8path(root).c_str(), &freeBytes, nullptr, nullptr))
             {
                 const double gb = (double)freeBytes.QuadPart / (1024.0 * 1024.0 * 1024.0);
@@ -153,6 +181,7 @@ namespace envcheck
             }
         }
 
+        // 检查 .kernel 状态文件是否存在并验证其 YAML 格式可解析性
         void CheckKernel(Report& r, const std::string& kernelPath)
         {
             if (kernelPath.empty())
@@ -163,9 +192,10 @@ namespace envcheck
                 Add(r, "kernel", "Kernel", Level::Info, false, "没有 .kernel（首次启动）");
                 return;
             }
+            // YAML 解析失败仅记录 Warning，确保可回退到默认 UI 状态
             try
             {
-                YAML::LoadFile(kernelPath);
+                YAML::Load(FileService::ReadTextOrThrow(kernelPath));
                 Add(r, "kernel", "Kernel", Level::Info, false, kernelPath);
             }
             catch (const std::exception& e)
@@ -175,6 +205,7 @@ namespace envcheck
             }
         }
 
+        // 查找工作区 .rbt 工程文件并校验图、协议与流引用文件完整性
         void CheckProject(Report& r, const std::string& root)
         {
             std::error_code ec;
@@ -196,10 +227,11 @@ namespace envcheck
             }
 
             project::Model pm;
-            if (!pm.Load(rbt.string()))
+            // 工程文件解析失败记为阻塞 Error，防止加载损坏工程状态
+            if (!pm.Load(FileService::PathToUtf8(rbt)))
             {
                 Add(r, "project", "Project", Level::Error, true,
-                    "工程无法解析: " + rbt.filename().string(), "检查 .rbt 格式或从备份恢复");
+                    "工程无法解析: " + FileService::PathToUtf8(rbt.filename()), "检查 .rbt 格式或从备份恢复");
                 return;
             }
 
@@ -214,7 +246,6 @@ namespace envcheck
                 need(g.files.graph);
                 for (const auto& x : g.files.protocols) need(x);
                 for (const auto& x : g.files.inputs) need(x);
-                need(!g.files.inputs.empty() ? g.files.inputs.front().c_str() : "");
             }
             for (const auto& s : pm.Streams())
                 need(s.streamFile);
@@ -224,10 +255,14 @@ namespace envcheck
                 Add(r, "project.files", "Project files", Level::Warning, false,
                     "引用文件缺失: " + missing, "打开工作区后补齐或重新指定");
             else
-                Add(r, "project", "Project", Level::Info, false, rbt.filename().string());
+                Add(r, "project", "Project", Level::Info, false, FileService::PathToUtf8(rbt.filename()));
         }
-    } // namespace
+    }
 
+    // ----------------------------------------------------------------------------
+    // 环境诊断总入口
+    // ----------------------------------------------------------------------------
+    // 依次执行图形、媒体、工作区与工程检查并汇总输出诊断日志
     Report Run(const std::string& workspaceRoot, const std::string& kernelPath)
     {
         Report r;

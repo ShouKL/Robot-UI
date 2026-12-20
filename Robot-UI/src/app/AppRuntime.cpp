@@ -1,33 +1,38 @@
-// ==========================================================================
-// AppRuntime.cpp — 运行时协调：链路/视频图启停、仿真开关、手柄采样线程、UI 动作分发
-// ==========================================================================
-#include "App.h"
-#include "..\editor\LogicEditor.h"
-#include "..\editor\VideoEditor.h"
-#include "..\ui\panel\RuntimePanel.h"
-#include "ConfigManagers.h"
-#include "..\runtime\RobotStateView.h"
-#include "..\runtime\Driver.h"
-#include "..\io\FileManager.h"
-#include "..\plugin\PluginManager.h"
-#include "..\ui\Sidebar.h"
-#include "..\ui\panel\ExtensionDetailPanel.h"
-#include "..\ui\panel\MonitorWallPanel.h"
-#include "..\ui\panel\OptionPanel.h"
-#include "..\ui\panel\TerminalPanel.h"
+// ============================================================================
+// File   : Robot-UI/src/app/AppRuntime.cpp
+// Module : App / Runtime
+// Brief  : 实现视频图运行时控制、仿真启停切换与后台手柄输入采集循环
+// Details:
+//   - 通过 StreamsSignature 对比流配置差异，在文档保存时刷新并按需重启视频图
+//   - 实现视频图启停与 ToggleSimulate/ToggleVideoRun 仿真及流运行状态切换
+//   - 通过互斥队列执行 UI 动作，并在 InputRoutine 中按采样频率周期下发驱动映射
+// ============================================================================
+#include "app/App.h"
+#include "ui/editors/LogicEditor.h"
+#include "ui/editors/VideoEditor.h"
+#include "ui/panels/RuntimePanel.h"
+#include "app/ConfigManagers.h"
+#include "runtime/bus/RobotStateView.h"
+#include "runtime/comm/DriveRuntime.h"
+#include "platform/FileService.h"
+#include "platform/RecentFileService.h"
+#include "plugin/PluginManager.h"
+#include "ui/panels/SidebarPanel.h"
+#include "ui/panels/PluginDetailPanel.h"
+#include "ui/panels/MonitorWallPanel.h"
+#include "ui/panels/SettingsPanel.h"
+#include "ui/panels/TerminalPanel.h"
 #include "Walnut\Application.h"
-#include "..\core\NotificationBus.h"
-#include "..\model\Project.h"
-#include "..\model\Stream.h"
-#include "..\graph\VideoGraph.h"
-#include "..\runtime\ChannelHub.h"
-#include "..\runtime\DeviceRegistry.h"
-#include "..\runtime\Driver.h"
-#include "..\runtime\InputRuntime.h"
-#include "..\runtime\TelemetryStore.h"
-#include "..\runtime\VideoRuntime.h"
-#include "..\ui\Style.h"
-#include "..\ui\panel\RuntimePanel.h"
+#include "core/NotificationBus.h"
+#include "model/ProjectModel.h"
+#include "model/StreamModel.h"
+#include "model/VideoGraphModel.h"
+#include "runtime/bus/ChannelHub.h"
+#include "runtime/input/DeviceRegistry.h"
+#include "runtime/input/InputRuntime.h"
+#include "runtime/bus/TelemetryStore.h"
+#include "runtime/video/VideoRuntime.h"
+#include "ui/common/Style.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -36,15 +41,18 @@
 #include <filesystem>
 #include <thread>
 
+// ----------------------------------------------------------------------------
+// 内部路径与流签名辅助
+// ----------------------------------------------------------------------------
 namespace
 {
-    // 工程清单里记的路径与编辑器里拿到的路径，可能是相对/绝对、大小写或斜杠不同，
-    // 统一成规范绝对路径再比较（Windows 大小写不敏感）。
+    // 将 UTF-8 路径转为规范化小写宽字符串以便进行不区分大小写的比较
     std::wstring NormalizePathForCompare(const std::string& path)
     {
         std::error_code ec;
         const std::filesystem::path q = std::filesystem::u8path(path);
         std::filesystem::path abs = std::filesystem::weakly_canonical(q, ec);
+        // 目标路径不存在时降级为绝对路径并做词法归一化
         if (ec)
             abs = std::filesystem::absolute(q, ec).lexically_normal();
         std::wstring w = abs.wstring();
@@ -52,6 +60,7 @@ namespace
             c = (wchar_t)std::towlower(c);
         return w;
     }
+    // 判断两条 UTF-8 路径是否指向同一底层文件
     bool SamePath(const std::string& a, const std::string& b)
     {
         if (a.empty() || b.empty())
@@ -61,7 +70,8 @@ namespace
             return true;
         return NormalizePathForCompare(a) == NormalizePathForCompare(b);
     }
-    // 正在用的 .stream 参数指纹：只取会进管线的字段，用于判断保存后要不要重启
+    inline std::string PathToUtf8(const std::filesystem::path& p) { return FileService::PathToUtf8(p); }
+    // 序列化视频图引用到的各路流关键配置作为热重载变更指纹
     std::string StreamsSignature(const VideoGraph& graph,
         const std::map<std::string, LiveStream>& streams)
     {
@@ -101,14 +111,17 @@ namespace
     }
 }
 
+// ----------------------------------------------------------------------------
+// 工程视频图与流配置同步
+// ----------------------------------------------------------------------------
 bool Robot_UI_Layer::IsProjectVideoPath(const std::string& path) const
 {
     return !m_VideoGraphPath.empty() && SamePath(path, m_VideoGraphPath);
 }
 
+// 优先从打开中的视频编辑器或磁盘文件重新加载工程级 VideoGraph
 bool Robot_UI_Layer::RefreshVideoGraphFromSource()
 {
-    // 1) 打开中的 .video 编辑器：内存里的图才是最新（自动保存有防抖，磁盘可能落后）
     for (auto& v : m_VideoEditors)
     {
         if (!v || !v->IsOpen() || v->Path().empty())
@@ -116,21 +129,19 @@ bool Robot_UI_Layer::RefreshVideoGraphFromSource()
         if (!IsProjectVideoPath(v->Path()))
             continue;
         m_VideoGraph = v->Graph();
-        // 顺手落盘：磁盘和实际运行的内容保持一致，下次冷启动不会又读到旧图
+        // 若对应 .video 存在未保存修改则先尝试落盘，失败时仍按内存内容运行
         if (v->IsDirty() && !v->SaveNow())
             WL_WARN_TAG("VIDEO", "编辑器里的 .video 保存失败，按内存内容运行: {}", v->Path());
         WL_INFO_TAG("APP", "视频图以打开中的编辑器为准: {} 节点 / {} 连线",
             (int)m_VideoGraph.nodes.size(), (int)m_VideoGraph.links.size());
         return true;
     }
-    // 2) 没有打开的编辑器：重新读工程的 .video
     if (m_VideoGraphPath.empty())
         return false;
     std::vector<std::string> errors;
     VideoGraph fresh;
     if (!fresh.LoadFile(m_VideoGraphPath, &errors))
     {
-        // 读不出来就不再拿旧图跑，避免监视墙继续显示已经不存在的连线
         m_VideoGraph = VideoGraph{};
         for (const auto& e : errors)
             WL_WARN_TAG("VIDEO", "{}: {}", m_VideoGraphPath, e);
@@ -142,25 +153,27 @@ bool Robot_UI_Layer::RefreshVideoGraphFromSource()
     return true;
 }
 
+// 解析指定视频流名称对应的 .stream 文件绝对路径
 std::string Robot_UI_Layer::VideoStreamFileFor(const std::string& name) const
 {
     if (name.empty())
         return {};
-    // .rbt 里有 名字→文件 映射就用它，否则按 .video 同目录 <名字>.stream 找（和 .video 编辑器一致）
+    // 优先从 ProjectModel 映射表中查找流文件路径，否则回退到同目录同名文件
     if (!m_NewProjectPath.empty())
     {
         const project::Model& pm = m_WorkspaceModel.Project();
         for (const auto& se : pm.Streams())
             if (se.name == name && !se.streamFile.empty())
-                return (std::filesystem::u8path(pm.Dir()) /
-                    std::filesystem::u8path(se.streamFile)).string();
+                return PathToUtf8(std::filesystem::u8path(pm.Dir()) /
+                    std::filesystem::u8path(se.streamFile));
     }
     if (m_VideoGraphPath.empty())
         return {};
-    return (std::filesystem::u8path(m_VideoGraphPath).parent_path() /
-        std::filesystem::u8path(name + ".stream")).string();
+    return PathToUtf8(std::filesystem::u8path(m_VideoGraphPath).parent_path() /
+        std::filesystem::u8path(name + ".stream"));
 }
 
+// 按当前 VideoGraph 引用的流节点从磁盘刷新 LiveStream 缓存
 void Robot_UI_Layer::RefreshVideoStreams()
 {
     if (m_VideoGraphPath.empty())
@@ -172,6 +185,7 @@ void Robot_UI_Layer::RefreshVideoStreams()
             continue;
         const std::string path = VideoStreamFileFor(n.stream);
         LiveStream ls;
+        // 单路 .stream 加载失败时沿用工程打开时的缓存避免中断整体流程
         if (!LoadStreamFile(path, ls))
         {
             WL_WARN_TAG("VIDEO", "刷新 .stream 失败，沿用打开工程时的缓存: {}", path);
@@ -185,13 +199,13 @@ void Robot_UI_Layer::RefreshVideoStreams()
         WL_INFO_TAG("VIDEO", "视频图 .stream 已按磁盘刷新（{} 路）", refreshed);
 }
 
+// 响应工程 .video 保存事件并在拓扑变化时热重启运行中的视频管线
 void Robot_UI_Layer::OnVideoDocumentSaved(const std::string& path)
 {
     if (!IsProjectVideoPath(path))
-        return;     // 不是工程正在用的那张 .video
+        return;
     const bool wasRunning = IsVideoGraphRunning();
     const std::string running = wasRunning ? m_RunningVideoGraph : std::string();
-    // 以最新内容为准（编辑器可能又改了，自动保存还没跟上）
     if (!RefreshVideoGraphFromSource())
     {
         if (wasRunning)
@@ -209,20 +223,18 @@ void Robot_UI_Layer::OnVideoDocumentSaved(const std::string& path)
         return;
     }
     if (fresh == running)
-        return;     // 内容和在跑的一样（只挪了节点/重复保存），不打断管线
-    // 图变了：旧管线必须停（否则监视墙继续放旧预览），再按新内容重启；
-    // 新图不可运行时保持停止，监视墙不再显示旧图标。
+        return;
     StopVideoGraph();
     WL_INFO_TAG("VIDEO", "视频图已改变，旧管线已停（{} 节点 / {} 连线）",
         (int)m_VideoGraph.nodes.size(), (int)m_VideoGraph.links.size());
     StartVideoGraph();
 }
 
+// 响应 .stream 保存事件，仅在流参数指纹变化且非预览模式时重启管线
 void Robot_UI_Layer::OnStreamDocumentSaved(const std::string& path)
 {
     if (m_VideoGraph.Empty())
         return;
-    // 只关心图里引用到的 .stream
     bool used = false;
     for (const auto& n : m_VideoGraph.nodes)
         if (n.type == VideoNodeType::Stream && SamePath(VideoStreamFileFor(n.stream), path))
@@ -242,25 +254,25 @@ void Robot_UI_Layer::OnStreamDocumentSaved(const std::string& path)
         return;
     }
     if (after == before)
-        return;     // 只是重复保存/改了不参与管线的字段，不打断管线
+        return;
+    // 预览模式下忽略在线管线重启以避免干扰本地调试状态
     if (m_Runtime.IsPreview())
     {
-        // 本地预览的源是图标，改 .stream 不影响当前管线；下次运行会重读
         WL_INFO_TAG("APP", "视频图 .stream 已更新（预览模式不重启管线）");
         return;
     }
-    // 联机运行用的是真实 rtspsrc：参数变了必须重建管线
     StopVideoGraph();
     WL_INFO_TAG("VIDEO", "视频图 .stream 已改变，按新参数重启");
     StartVideoGraph();
 }
 
+// ----------------------------------------------------------------------------
+// 视频图管线启停控制
+// ----------------------------------------------------------------------------
+// 刷新视频图与流配置并启动工程级 VideoRuntime 管线
 void Robot_UI_Layer::StartVideoGraph()
 {
-    // 工程打开时缓存的 m_VideoGraph 可能已经过期（刚在编辑器里连/断了线），
-    // 启动前一律重新取一次，否则文件明明有连线却按 0 连线去展开。
     RefreshVideoGraphFromSource();
-    // .stream 同理：改了 url/latency/decoder 后要按磁盘重读，才能在这次运行里生效
     RefreshVideoStreams();
     if (m_VideoGraph.Empty())
     {
@@ -283,6 +295,7 @@ void Robot_UI_Layer::StartVideoGraph()
         WL_INFO_TAG("VIDEO", "pipeline={}", m_VideoRuntime->DumpPipeline());
 }
 
+// 停止旧管线并用给定的图和流配置重建并启动 VideoRuntime
 bool Robot_UI_Layer::StartVideoGraphFrom(const VideoGraph& graph,
     const std::map<std::string, LiveStream>& streams,
     std::vector<std::string>& errors)
@@ -294,12 +307,13 @@ bool Robot_UI_Layer::StartVideoGraphFrom(const VideoGraph& graph,
         m_VideoRuntime.reset();
         return false;
     }
-    // 记下正在跑的图/流参数：保存事件回来时能判断“其实没变”，不必停/起管线
+    // 记录当前运行的图文本与流指纹供后续保存时做增量变更比对
     m_RunningVideoGraph = graph.ToText();
     m_RunningVideoStreams = StreamsSignature(graph, streams);
     return true;
 }
 
+// 清空运行态指纹并停止且释放 VideoRuntime 实例
 void Robot_UI_Layer::StopVideoGraph()
 {
     m_RunningVideoGraph.clear();
@@ -316,6 +330,10 @@ bool Robot_UI_Layer::IsVideoGraphRunning() const
     return m_VideoRuntime && m_VideoRuntime->IsRunning();
 }
 
+// ----------------------------------------------------------------------------
+// 运行状态查询与 UI 动作调度
+// ----------------------------------------------------------------------------
+// 检查全局或任一打开的逻辑图与视频编辑器是否处于预览模拟状态
 bool Robot_UI_Layer::IsSimulatingAny() const
 {
     if (m_Runtime.IsPreview())
@@ -329,6 +347,7 @@ bool Robot_UI_Layer::IsSimulatingAny() const
     return false;
 }
 
+// 判断是否处于真实联机或工程级视频图运行状态并排除所有预览模式
 bool Robot_UI_Layer::IsFlowRunning() const
 {
     if (m_Runtime.IsPreview())
@@ -339,47 +358,25 @@ bool Robot_UI_Layer::IsFlowRunning() const
     return (m_RuntimePanel && m_RuntimePanel->IsConnected()) || IsVideoGraphRunning();
 }
 
+// 从任意线程向 UI 动作队列投递指令并限制队列上限为 64
 void Robot_UI_Layer::ExecuteUiAction(int action)
 {
-    // 图求值线程中触发的“运行/连接/保存”动作不能当场执行：
-    // 先入队，下一帧 UI 线程处理，避免在 Evaluate 内改图状态。
-    if (action >= (int)UiActionId::Simulate && action <= (int)UiActionId::Save)
-    {
-        if (m_PendingUiActions.size() < 16)
-            m_PendingUiActions.push_back(action);
-        return;
-    }
-    switch ((UiActionId)action)
-    {
-    case UiActionId::Explorer:      if (m_Sidebar) m_Sidebar->ShowView(Sidebar::View::Explorer); break;
-    case UiActionId::Extensions:    if (m_Sidebar) m_Sidebar->ShowView(Sidebar::View::Extensions); break;
-    case UiActionId::RobotStatus:   if (m_Sidebar) m_Sidebar->ShowView(Sidebar::View::RobotStatus); break;
-    case UiActionId::Windows:       if (m_Sidebar) m_Sidebar->ShowView(Sidebar::View::Windows); break;
-    case UiActionId::Terminal:      m_TerminalOpen = !m_TerminalOpen; break;
-    case UiActionId::MonitorWallPanel:   m_MonitorWallOpen = !m_MonitorWallOpen; break;
-    case UiActionId::Yaml:          SetAllYamlVisible(!m_Docs.ShowYaml()); break;
-    case UiActionId::Fullscreen:
-        if (HWND hwnd = GetActiveWindow())
-            ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
-        break;
-    case UiActionId::ResetLayout:   RequestLayoutReset(); break;
-    case UiActionId::NextCamera:
-        if (auto* mgr = m_ConfigManagers ? m_ConfigManagers->GetLiveStreamManager() : nullptr)
-        {
-            const int n = mgr->GetItemCount();
-            if (n > 0) mgr->SelectItem((mgr->GetSelectedIndex() + 1) % n);
-        }
-        break;
-    default: break;
-    }
+    std::lock_guard<std::mutex> lock(m_PendingUiActionsMutex);
+    if (m_PendingUiActions.size() < 64)
+        m_PendingUiActions.push_back(action);
 }
 
+// 在主线程消费待处理的 UI 动作队列并分发到对应面板或运行时控制
 void Robot_UI_Layer::ProcessPendingUiActions()
 {
-    if (m_PendingUiActions.empty())
-        return;
     std::vector<int> pending;
-    pending.swap(m_PendingUiActions);
+    // 在锁内交换队列以缩短持锁时间并避免执行动作时发生死锁
+    {
+        std::lock_guard<std::mutex> lock(m_PendingUiActionsMutex);
+        if (m_PendingUiActions.empty())
+            return;
+        pending.swap(m_PendingUiActions);
+    }
     for (int action : pending)
     {
         switch ((UiActionId)action)
@@ -395,14 +392,36 @@ void Robot_UI_Layer::ProcessPendingUiActions()
             if (m_RuntimePanel) m_RuntimePanel->Disconnect();
             break;
         case UiActionId::Save:          FileSave(); break;
+        case UiActionId::Explorer:      if (m_Sidebar) m_Sidebar->ShowView(Sidebar::View::Explorer); break;
+        case UiActionId::Extensions:    if (m_Sidebar) m_Sidebar->ShowView(Sidebar::View::Extensions); break;
+        case UiActionId::RobotStatus:   if (m_Sidebar) m_Sidebar->ShowView(Sidebar::View::RobotStatus); break;
+        case UiActionId::Windows:       if (m_Sidebar) m_Sidebar->ShowView(Sidebar::View::Windows); break;
+        case UiActionId::Terminal:         m_Windows.Toggle("terminal"); break;
+        case UiActionId::MonitorWallPanel: m_Windows.Toggle("monitor_wall"); break;
+        case UiActionId::Yaml:          SetAllYamlVisible(!m_Docs.ShowYaml()); break;
+        case UiActionId::Fullscreen:
+            if (HWND hwnd = GetActiveWindow())
+                ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+            break;
+        case UiActionId::ResetLayout:   RequestLayoutReset(); break;
+        case UiActionId::NextCamera:
+            if (auto* mgr = m_ConfigManagers ? m_ConfigManagers->GetLiveStreamManager() : nullptr)
+            {
+                const int n = mgr->GetItemCount();
+                if (n > 0) mgr->SelectItem((mgr->GetSelectedIndex() + 1) % n);
+            }
+            break;
         default: break;
         }
     }
 }
 
+// ----------------------------------------------------------------------------
+// 联机与预览模式切换
+// ----------------------------------------------------------------------------
+// 在真实联机运行与停止状态间切换，启动前先清理所有预览状态
 void Robot_UI_Layer::ToggleVideoRun()
 {
-    // Preview → Live：先完整停掉预览，包括工作区级 drive / video
     if (m_Runtime.IsPreview())
     {
         if (m_RuntimePanel)
@@ -429,10 +448,10 @@ void Robot_UI_Layer::ToggleVideoRun()
             StopVideoGraph();
         m_Runtime.Stop();
         WL_INFO_TAG("APP", "联机运行已停止");
+        // 停止联机后立即应用运行期间挂起的文档变更
         ApplyPendingDocumentChanges();
         return;
     }
-    // 保险：编辑器级预览（没有经过工具栏）也要先停
     for (auto& g : m_GraphFiles)
         if (g && g->IsOpen() && g->IsSimulating())
         {
@@ -449,9 +468,9 @@ void Robot_UI_Layer::ToggleVideoRun()
     WL_INFO_TAG("APP", "联机运行已启动（真实连接 + 工程视频图）");
 }
 
+// 切换工作区级本地预览模式，启动前先断开真实联机并关闭工程视频图
 void Robot_UI_Layer::ToggleSimulate()
 {
-    // 工作区级 Preview 不再依赖“有没有打开 logic/video 编辑器”
     if (IsFlowRunning())
     {
         if (m_RuntimePanel)
@@ -482,20 +501,19 @@ void Robot_UI_Layer::ToggleSimulate()
     bool started = false;
     if (m_RuntimePanel && m_RuntimePanel->StartPreview())
         started = true;
-    // 必须先进入 Preview，VideoRuntime 展开 source 时才会走图标源
     m_Runtime.StartPreview(this);
-    // 模拟也走 video 图；源由 Stream 在 Preview 下切成图标，video 只负责处理
     StartVideoGraph();
     for (auto& g : m_GraphFiles)
         if (g && g->IsOpen() && !g->IsSimulating())
         {
             g->ToggleSimulate();
-            g->SetDrivePreview(!started);   // RuntimePanel 已启动时不重复启动
+            // 仅当 RuntimePanel 未能接管预览时才由逻辑图开启驱动本地预览
+            g->SetDrivePreview(!started);
         }
-    // 模拟不启动 .video 预览，视频统一走 ImageVideoSource
     bool anyPreview = false;
     for (const auto& n : drive::RunningNames())
         if (drive::IsPreviewNamed(n)) { anyPreview = true; break; }
+    // 再次核对各子系统实际预览状态，若均未启动成功则回退为停止态
     if (started || IsVideoGraphRunning() || anyPreview ||
         (m_RuntimePanel && m_RuntimePanel->IsPreviewing()))
         m_Runtime.StartPreview(this);
@@ -504,6 +522,10 @@ void Robot_UI_Layer::ToggleSimulate()
     WL_INFO_TAG("APP", "本地预览已启动（工作区级，不发送数据），globalMode={}", RuntimeManager::GlobalMode());
 }
 
+// ----------------------------------------------------------------------------
+// 高频输入采集线程主循环
+// ----------------------------------------------------------------------------
+// 后台线程主循环，按设定发送频率将输入设备状态映射并写入驱动通道
 void Robot_UI_Layer::InputRoutine()
 {
     WL_INFO_TAG("GAMEPAD", "Input routine started");
@@ -515,13 +537,9 @@ void Robot_UI_Layer::InputRoutine()
         {
             auto t0 = std::chrono::steady_clock::now();
             {
-                // 把实时手柄值喂给【每一条正在运行的链路】：
-                // 值来自 InputRuntime 按 .input 编译好的字段（与链路一一对应）。
-                // 这样两条链路各拿各的字段，互不影响。
+                // 启用正弦波测试注入时跳过真实输入映射以避免通道写冲突
                 if (!m_DriveSineInjection)
                 {
-                    // 只喂已完成握手/打开端口的链路；TCP 还在 connect 时喂键没有意义，
-                    // 也会让日志看起来像"点连接立马就有手柄值"。
                     for (const auto& pipe : drive::ConnectedNames())
                     {
                         std::map<std::string, float> fields;
@@ -540,13 +558,14 @@ void Robot_UI_Layer::InputRoutine()
             auto now = std::chrono::steady_clock::now();
             if (now < target) {
                 auto remain = target - now;
+                // 发送频率不低于 200Hz 时改用 YieldProcessor 自旋等待以保证定时精度
                 if (freqHz >= 200)
                     while (std::chrono::steady_clock::now() < target) YieldProcessor();
                 else
                     std::this_thread::sleep_for(remain);
             }
-            // 如果本帧超时，不补 sleep，直接进入下一帧
-        } // try
+        }
+        // 捕获循环内异常并休眠 100ms 退避，防止后台线程退出或高频刷日志
         catch (const std::exception& e)
         {
             WL_ERROR_TAG("GAMEPAD", "Exception in loop #{}: {}", iteration, e.what());
@@ -560,15 +579,3 @@ void Robot_UI_Layer::InputRoutine()
     }
     WL_INFO_TAG("GAMEPAD", "Input routine stopped");
 }
-
-
-
-
-
-
-
-
-
-
-
-

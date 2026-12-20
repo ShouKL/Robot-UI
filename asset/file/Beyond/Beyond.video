@@ -1,6 +1,6 @@
 video:
   nodes:
-    - {id: 8, type: sink, role: preview, name: preview_8, x: 318, y: -6}
+    - {id: 8, type: sink, role: preview, name: preview_8, x: 350, y: 10}
     - {id: 9, type: stream, stream: Camera, x: 25, y: 36}
   links:
     - {from: 9, to: 8}

@@ -1,16 +1,12 @@
 // ============================================================================
-// ui_theme.cpp — 界面风格插件
-// ----------------------------------------------------------------------------
-// 风格主权在插件：启用时接管 ImGui 样式，宿主只保留一份默认风格。
-//
-//   · 9 套「原版」主题逐字搬自原 Robot-UI/src/imgui_style.cpp
-//   · 15 套新增主题参考常见开源配色（Dracula / Nord / One Dark / Solarized /
-//     Gruvbox / Tokyo Night / Catppuccin / Monokai / Ayu / Material /
-//     Everforest / Cyberpunk / High Contrast / Glass 玻璃感）
-//
-// 插件自包含：主题选择存 data/theme.yaml，Spectrum 配色头随插件分发。
+// File   : plugins/ui_theme/ui_theme.cpp
+// Module : Plugin / Theme
+// Brief  : 实现 ImGui 多主题切换、字体扫描与可读性自适应调整插件
+// Details:
+//   - 定义 Theme、Palette 与 Settings，内置 Cinder、Spectrum、Dracula 等多种主题
+//   - 通过 ScanFonts 与 RequestFontApply 扫描字体，用 EnsureReadable 校验对比度
+//   - 读写 theme.yaml，经 OnTick 与 StyleChangedExternally 监测外部样式并在卸载恢复
 // ============================================================================
-
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -19,6 +15,8 @@
 
 #include "vendor/imgui-style/spectrum/imgui_spectrum.h"
 #include "rui_plugin.h"
+#include "rui_ui.h"
+#include "rui_util.h"
 
 #include <algorithm>
 #include <cctype>
@@ -32,86 +30,38 @@
 
 namespace {
 
-const RuiHostApi *g_Host = nullptr;
-
-ImGuiStyle g_DefaultStyle;                 // 宿主初始样式（Walnut Default 主题用）
-ImGuiStyle g_AppliedStyle;                 // 应用后的快照，用于自愈检测
+// ----------------------------------------------------------------------------
+// 样式快照与配置文件路径
+// ----------------------------------------------------------------------------
+ImGuiStyle g_DefaultStyle;
+ImGuiStyle g_AppliedStyle;
 bool       g_HasSnapshot = false;
 
-// ---------------------------------------------------------------------------
-// 路径：<插件目录>/data/theme.yaml
-// ---------------------------------------------------------------------------
-
-std::string ModuleDir()
-{
-    HMODULE mod = nullptr;
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            (LPCWSTR)&ModuleDir, &mod) || !mod)
-        return {};
-
-    wchar_t buf[MAX_PATH] = {};
-    const DWORD n = GetModuleFileNameW(mod, buf, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH)
-        return {};
-
-    std::wstring ws(buf, n);
-    const size_t slash = ws.find_last_of(L"\\/");
-    if (slash == std::wstring::npos)
-        return {};
-    ws.resize(slash);
-
-    const int need = WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), (int)ws.size(),
-                                         nullptr, 0, nullptr, nullptr);
-    if (need <= 0)
-        return {};
-
-    std::string out((size_t)need, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), (int)ws.size(),
-                        out.data(), need, nullptr, nullptr);
-    return out;
-}
-
-std::string PluginRoot()
-{
-    std::string self = ModuleDir();
-    if (self.empty())
-        return {};
-
-    const size_t slash = self.find_last_of("\\/");
-    if (slash != std::string::npos)
-    {
-        const std::string leaf = self.substr(slash + 1);
-        if (leaf == "Debug" || leaf == "Release" || leaf == "Dist")
-            self = self.substr(0, slash);
-    }
-    return self;
-}
-
+// 获取当前插件目录下的 theme.yaml 配置文件路径
 std::string SettingsPath()
 {
-    const std::string root = PluginRoot();
+    // 传入自身函数指针以定位插件根目录，空路径时返回空串
+    const std::string root = rui::PluginRoot(reinterpret_cast<const void*>(&SettingsPath));
     return root.empty() ? std::string() : root + "\\data\\theme.yaml";
 }
 
 void ApplyCurrent();
 void SaveSettings();
 
-// ============================================================================
-// 原版主题（9 套，逐字搬运）
-// ============================================================================
-
+// ----------------------------------------------------------------------------
+// 内置与经典预设主题
+// ----------------------------------------------------------------------------
+// 将当前 ImGui 样式重置为 g_DefaultStyle 保存的默认外观
 void ApplyWalnutDefault()
 {
-    ImGuiStyle &s = ImGui::GetStyle();
-    ImGuiStyle &mStyle = s;   // 原实现逐字搬过来
-    s = g_DefaultStyle;
+    ImGui::GetStyle() = g_DefaultStyle;
 }
 
+// 应用 Cinder 预设的紧凑布局参数与暗色系配色
 void ApplyCinder()
 {
     ImGuiStyle &s = ImGui::GetStyle();
-    ImGuiStyle &mStyle = s;   // 原实现逐字搬过来
+    ImGuiStyle &mStyle = s;
     mStyle.WindowMinSize = ImVec2(160, 20);
     mStyle.FramePadding = ImVec2(4, 2);
     mStyle.ItemSpacing = ImVec2(6, 2);
@@ -166,34 +116,35 @@ void ApplyCinder()
     mStyle.Colors[ImGuiCol_ModalWindowDimBg] = ImVec4(0.20f, 0.22f, 0.27f, 0.73f);
 }
 
+// 应用 Spectrum 预设的浅色系颜色表与圆角配置
 void ApplySpectrum()
 {
     ImGuiStyle &s = ImGui::GetStyle();
-    ImGuiStyle &mStyle = s;   // 原实现逐字搬过来
+    ImGuiStyle &mStyle = s;
     mStyle.GrabRounding = 4.0f;
     ImVec4* colors = mStyle.Colors;
-    colors[ImGuiCol_Text] = ImGui::ColorConvertU32ToFloat4(ImGui::Spectrum::GRAY800); // text on hovered controls is gray900
+    colors[ImGuiCol_Text] = ImGui::ColorConvertU32ToFloat4(ImGui::Spectrum::GRAY800);
     colors[ImGuiCol_TextDisabled] = ImGui::ColorConvertU32ToFloat4(ImGui::Spectrum::GRAY500);
     colors[ImGuiCol_WindowBg] = ImGui::ColorConvertU32ToFloat4(ImGui::Spectrum::GRAY100);
     colors[ImGuiCol_ChildBg] = ImVec4(0.00f, 0.00f, 0.00f, 0.00f);
-    colors[ImGuiCol_PopupBg] = ImGui::ColorConvertU32ToFloat4(ImGui::Spectrum::GRAY50); // not sure about this. Note: applies to tooltips too.
+    colors[ImGuiCol_PopupBg] = ImGui::ColorConvertU32ToFloat4(ImGui::Spectrum::GRAY50);
     colors[ImGuiCol_Border] = ImGui::ColorConvertU32ToFloat4(ImGui::Spectrum::GRAY300);
-    colors[ImGuiCol_BorderShadow] = ImGui::ColorConvertU32ToFloat4(ImGui::Spectrum::Static::NONE); // We don't want shadows. Ever.
-    colors[ImGuiCol_FrameBg] = ImGui::ColorConvertU32ToFloat4(ImGui::Spectrum::GRAY75); // this isnt right, spectrum does not do this, but it's a good fallback
+    colors[ImGuiCol_BorderShadow] = ImGui::ColorConvertU32ToFloat4(ImGui::Spectrum::Static::NONE);
+    colors[ImGuiCol_FrameBg] = ImGui::ColorConvertU32ToFloat4(ImGui::Spectrum::GRAY75);
     colors[ImGuiCol_FrameBgHovered] = ImGui::ColorConvertU32ToFloat4(ImGui::Spectrum::GRAY50);
     colors[ImGuiCol_FrameBgActive] = ImGui::ColorConvertU32ToFloat4(ImGui::Spectrum::GRAY200);
-    colors[ImGuiCol_TitleBg] = ImGui::ColorConvertU32ToFloat4(ImGui::Spectrum::GRAY300); // those titlebar values are totally made up, spectrum does not have this.
+    colors[ImGuiCol_TitleBg] = ImGui::ColorConvertU32ToFloat4(ImGui::Spectrum::GRAY300);
     colors[ImGuiCol_TitleBgActive] = ImGui::ColorConvertU32ToFloat4(ImGui::Spectrum::GRAY200);
     colors[ImGuiCol_TitleBgCollapsed] = ImGui::ColorConvertU32ToFloat4(ImGui::Spectrum::GRAY400);
     colors[ImGuiCol_MenuBarBg] = ImGui::ColorConvertU32ToFloat4(ImGui::Spectrum::GRAY100);
-    colors[ImGuiCol_ScrollbarBg] = ImGui::ColorConvertU32ToFloat4(ImGui::Spectrum::GRAY100); // same as regular background
+    colors[ImGuiCol_ScrollbarBg] = ImGui::ColorConvertU32ToFloat4(ImGui::Spectrum::GRAY100);
     colors[ImGuiCol_ScrollbarGrab] = ImGui::ColorConvertU32ToFloat4(ImGui::Spectrum::GRAY400);
     colors[ImGuiCol_ScrollbarGrabHovered] = ImGui::ColorConvertU32ToFloat4(ImGui::Spectrum::GRAY600);
     colors[ImGuiCol_ScrollbarGrabActive] = ImGui::ColorConvertU32ToFloat4(ImGui::Spectrum::GRAY700);
     colors[ImGuiCol_CheckMark] = ImGui::ColorConvertU32ToFloat4(ImGui::Spectrum::BLUE500);
     colors[ImGuiCol_SliderGrab] = ImGui::ColorConvertU32ToFloat4(ImGui::Spectrum::GRAY700);
     colors[ImGuiCol_SliderGrabActive] = ImGui::ColorConvertU32ToFloat4(ImGui::Spectrum::GRAY800);
-    colors[ImGuiCol_Button] = ImGui::ColorConvertU32ToFloat4(ImGui::Spectrum::GRAY75); // match default button to Spectrum's 'Action Button'.
+    colors[ImGuiCol_Button] = ImGui::ColorConvertU32ToFloat4(ImGui::Spectrum::GRAY75);
     colors[ImGuiCol_ButtonHovered] = ImGui::ColorConvertU32ToFloat4(ImGui::Spectrum::GRAY50);
     colors[ImGuiCol_ButtonActive] = ImGui::ColorConvertU32ToFloat4(ImGui::Spectrum::GRAY200);
     colors[ImGuiCol_Header] = ImGui::ColorConvertU32ToFloat4(ImGui::Spectrum::BLUE400);
@@ -217,12 +168,12 @@ void ApplySpectrum()
     colors[ImGuiCol_ModalWindowDimBg] = ImVec4(0.20f, 0.20f, 0.20f, 0.35f);
 }
 
+// 应用 Enemymouse 预设的纯黑高对比青色系主题
 void ApplyEnemymouse()
 {
     ImGuiStyle &s = ImGui::GetStyle();
-    ImGuiStyle &mStyle = s;   // 原实现逐字搬过来
+    ImGuiStyle &mStyle = s;
     mStyle.Alpha = 1.0;
-    /*      mStyle.WindowFillAlphaDefault = 0.83;*/   // done
     mStyle.ChildRounding = 3;
     mStyle.WindowRounding = 3;
     mStyle.GrabRounding = 1;
@@ -261,9 +212,6 @@ void ApplyEnemymouse()
     mStyle.Colors[ImGuiCol_ResizeGrip] = ImVec4(0.00f, 1.00f, 1.00f, 0.54f);
     mStyle.Colors[ImGuiCol_ResizeGripHovered] = ImVec4(0.00f, 1.00f, 1.00f, 0.74f);
     mStyle.Colors[ImGuiCol_ResizeGripActive] = ImVec4(0.00f, 1.00f, 1.00f, 1.00f);
-    /*  mStyle.Colors[ImGuiCol_CloseButton] = ImVec4(0.00f, 0.78f, 0.78f, 0.35f);
-    mStyle.Colors[ImGuiCol_CloseButtonHovered] = ImVec4(0.00f, 0.78f, 0.78f, 0.47f);
-    mStyle.Colors[ImGuiCol_CloseButtonActive] = ImVec4(0.00f, 0.78f, 0.78f, 1.00f);*/ // done
     mStyle.Colors[ImGuiCol_PlotLines] = ImVec4(0.00f, 1.00f, 1.00f, 1.00f);
     mStyle.Colors[ImGuiCol_PlotLinesHovered] = ImVec4(0.00f, 1.00f, 1.00f, 1.00f);
     mStyle.Colors[ImGuiCol_PlotHistogram] = ImVec4(0.00f, 1.00f, 1.00f, 1.00f);
@@ -272,10 +220,11 @@ void ApplyEnemymouse()
     mStyle.Colors[ImGuiCol_ModalWindowDimBg] = ImVec4(0.04f, 0.10f, 0.09f, 0.51f);
 }
 
+// 应用 LedSynthmaster 预设的米白底亮绿强调主题
 void ApplyLedSynthmaster()
 {
     ImGuiStyle &s = ImGui::GetStyle();
-    ImGuiStyle &mStyle = s;   // 原实现逐字搬过来
+    ImGuiStyle &mStyle = s;
     mStyle.WindowPadding = ImVec2(15, 15);
     mStyle.WindowRounding = 5.0f;
     mStyle.FramePadding = ImVec2(5, 5);
@@ -321,9 +270,6 @@ void ApplyLedSynthmaster()
     mStyle.Colors[ImGuiCol_ResizeGrip] = ImVec4(0.00f, 0.00f, 0.00f, 0.04f);
     mStyle.Colors[ImGuiCol_ResizeGripHovered] = ImVec4(0.25f, 1.00f, 0.00f, 0.78f);
     mStyle.Colors[ImGuiCol_ResizeGripActive] = ImVec4(0.25f, 1.00f, 0.00f, 1.00f);
-    /*mStyle.Colors[ImGuiCol_CloseButton] = ImVec4(0.40f, 0.39f, 0.38f, 0.16f);
-    mStyle.Colors[ImGuiCol_CloseButtonHovered] = ImVec4(0.40f, 0.39f, 0.38f, 0.39f);
-    mStyle.Colors[ImGuiCol_CloseButtonActive] = ImVec4(0.40f, 0.39f, 0.38f, 1.00f);*/ // done
     mStyle.Colors[ImGuiCol_PlotLines] = ImVec4(0.40f, 0.39f, 0.38f, 0.63f);
     mStyle.Colors[ImGuiCol_PlotLinesHovered] = ImVec4(0.25f, 1.00f, 0.00f, 1.00f);
     mStyle.Colors[ImGuiCol_PlotHistogram] = ImVec4(0.40f, 0.39f, 0.38f, 0.63f);
@@ -332,10 +278,11 @@ void ApplyLedSynthmaster()
     mStyle.Colors[ImGuiCol_ModalWindowDimBg] = ImVec4(1.00f, 0.98f, 0.95f, 0.73f);
 }
 
+// 应用 Dougblinks 预设的浅灰蓝经典桌面风主题
 void ApplyDougblinks()
 {
     ImGuiStyle &s = ImGui::GetStyle();
-    ImGuiStyle &mStyle = s;   // 原实现逐字搬过来
+    ImGuiStyle &mStyle = s;
     mStyle.Alpha = 1.0f;
     mStyle.FrameRounding = 3.0f;
     mStyle.Colors[ImGuiCol_Text] = ImVec4(0.00f, 0.00f, 0.00f, 1.00f);
@@ -372,9 +319,6 @@ void ApplyDougblinks()
     mStyle.Colors[ImGuiCol_ResizeGrip] = ImVec4(1.00f, 1.00f, 1.00f, 0.50f);
     mStyle.Colors[ImGuiCol_ResizeGripHovered] = ImVec4(0.26f, 0.59f, 0.98f, 0.67f);
     mStyle.Colors[ImGuiCol_ResizeGripActive] = ImVec4(0.26f, 0.59f, 0.98f, 0.95f);
-    /* mStyle.Colors[ImGuiCol_CloseButton] = ImVec4(0.59f, 0.59f, 0.59f, 0.50f);
-    mStyle.Colors[ImGuiCol_CloseButtonHovered] = ImVec4(0.98f, 0.39f, 0.36f, 1.00f);
-    mStyle.Colors[ImGuiCol_CloseButtonActive] = ImVec4(0.98f, 0.39f, 0.36f, 1.00f);*/  // done
     mStyle.Colors[ImGuiCol_PlotLines] = ImVec4(0.39f, 0.39f, 0.39f, 1.00f);
     mStyle.Colors[ImGuiCol_PlotLinesHovered] = ImVec4(1.00f, 0.43f, 0.35f, 1.00f);
     mStyle.Colors[ImGuiCol_PlotHistogram] = ImVec4(0.90f, 0.70f, 0.00f, 1.00f);
@@ -383,51 +327,52 @@ void ApplyDougblinks()
     mStyle.Colors[ImGuiCol_ModalWindowDimBg] = ImVec4(0.20f, 0.20f, 0.20f, 0.35f);
 }
 
+// ----------------------------------------------------------------------------
+// ImGui 原生标准主题
+// ----------------------------------------------------------------------------
 void ApplyClassic()
 {
     ImGuiStyle &s = ImGui::GetStyle();
-    ImGuiStyle &mStyle = s;   // 原实现逐字搬过来
+    ImGuiStyle &mStyle = s;
     ImGui::StyleColorsClassic();
 }
 
 void ApplyDark()
 {
     ImGuiStyle &s = ImGui::GetStyle();
-    ImGuiStyle &mStyle = s;   // 原实现逐字搬过来
+    ImGuiStyle &mStyle = s;
     ImGui::StyleColorsDark();
 }
 
 void ApplyLight()
 {
     ImGuiStyle &s = ImGui::GetStyle();
-    ImGuiStyle &mStyle = s;   // 原实现逐字搬过来
+    ImGuiStyle &mStyle = s;
     ImGui::StyleColorsLight();
 }
 
-
-// ============================================================================
-// 新增主题（参考常见开源配色）
 // ----------------------------------------------------------------------------
-// 统一走 ApplyPalette：一次给出背景 / 面板 / 输入框 / 文字 / 强调色即可，
-// 避免每套主题重复写 20 多条颜色赋值。
-// ============================================================================
-
+// 调色板抽象与通用应用器
+// ----------------------------------------------------------------------------
+// 封装主题的背景、边框、文本、强调色与统一圆角参数
 struct Palette
 {
-    ImVec4 bg;        // 窗口背景
-    ImVec4 child;     // 子窗口
-    ImVec4 popup;     // 弹窗
-    ImVec4 border;    // 边框
-    ImVec4 frame;     // 输入框
-    ImVec4 text;      // 正文
-    ImVec4 textDim;   // 次要文字
-    ImVec4 accent;    // 强调（选中、滑块、勾选）
-    ImVec4 accentHot; // 强调悬停
-    float  rounding;  // 圆角
+    ImVec4 bg;
+    ImVec4 child;
+    ImVec4 popup;
+    ImVec4 border;
+    ImVec4 frame;
+    ImVec4 text;
+    ImVec4 textDim;
+    ImVec4 accent;
+    ImVec4 accentHot;
+    float  rounding;
 };
 
+// 根据明暗基底与 Palette 配置批量设置 ImGui 样式
 void ApplyPalette(const Palette &p, bool lightBase = false)
 {
+    // 先重置为原生明暗基线样式，确保未覆写颜色项有默认值
     if (lightBase) ImGui::StyleColorsLight();
     else           ImGui::StyleColorsDark();
 
@@ -437,6 +382,7 @@ void ApplyPalette(const Palette &p, bool lightBase = false)
     s.WindowRounding    = p.rounding;
     s.ChildRounding     = p.rounding;
     s.PopupRounding     = p.rounding;
+    // 将控件与滑块圆角上限独立钳制为 6.0f
     s.FrameRounding     = p.rounding > 6.0f ? 6.0f : p.rounding;
     s.GrabRounding      = p.rounding > 6.0f ? 6.0f : p.rounding;
     s.TabRounding       = p.rounding;
@@ -498,7 +444,10 @@ ImVec4 Rgb(int r, int g, int b, float a = 1.0f)
     return ImVec4(r / 255.0f, g / 255.0f, b / 255.0f, a);
 }
 
-// ---- 玻璃感（半透明 + 浅色描边 + 大圆角） ----
+// ----------------------------------------------------------------------------
+// 基于调色板的扩展主题
+// ----------------------------------------------------------------------------
+// 应用半透明玻璃风格暗色主题并额外覆写边框与标题栏
 void ApplyGlass()
 {
     Palette p;
@@ -514,14 +463,16 @@ void ApplyGlass()
     p.rounding  = 12.0f;
     ApplyPalette(p);
 
+    // 开启控件边框并覆写标题栏与激活标签页的半透明底色
     ImGuiStyle &s = ImGui::GetStyle();
     s.WindowBorderSize = 1.0f;
-    s.FrameBorderSize  = 1.0f;   // 细描边，玻璃质感
+    s.FrameBorderSize  = 1.0f;
     s.Colors[ImGuiCol_TitleBg]       = ImVec4(1, 1, 1, 0.06f);
     s.Colors[ImGuiCol_TitleBgActive] = ImVec4(1, 1, 1, 0.10f);
     s.Colors[ImGuiCol_TabActive]     = ImVec4(1, 1, 1, 0.12f);
 }
 
+// 构造并应用 Dracula 调色板暗色主题
 void ApplyDracula()
 {
     Palette p;
@@ -538,6 +489,7 @@ void ApplyDracula()
     ApplyPalette(p);
 }
 
+// 构造并应用 Nord 调色板暗色主题
 void ApplyNord()
 {
     Palette p;
@@ -554,6 +506,7 @@ void ApplyNord()
     ApplyPalette(p);
 }
 
+// 构造并应用 OneDark 调色板暗色主题
 void ApplyOneDark()
 {
     Palette p;
@@ -570,6 +523,7 @@ void ApplyOneDark()
     ApplyPalette(p);
 }
 
+// 构造并应用 SolarizedDark 调色板暗色主题
 void ApplySolarizedDark()
 {
     Palette p;
@@ -745,76 +699,73 @@ void ApplyHighContrast()
     p.rounding  = 0.0f;
     ApplyPalette(p);
 
+    // 高对比度模式额外强制窗口与控件边框线宽以强化边界辨识
     ImGuiStyle &s = ImGui::GetStyle();
     s.WindowBorderSize = 2.0f;
     s.FrameBorderSize  = 1.0f;
 }
 
-// ============================================================================// 主题表
-// ============================================================================
-
+// ----------------------------------------------------------------------------
+// 主题元数据与全局配置
+// ----------------------------------------------------------------------------
+// 描述单个内置或预设主题的标识、分类及应用回调
 struct Theme
 {
     const char *id;
     const char *name;
-    const char *kind;      // Original / Open Source / Special
+    const char *kind;
     const char *note;
     void      (*apply)();
 };
 
 const Theme kThemes[] = {
-    // 原版：逐字移植自宿主旧样式系统
-    { "walnut_default", "Walnut Default", "原版", "宿主初始样式",             &ApplyWalnutDefault },
-    { "cinder",         "Cinder",         "原版", "暗蓝灰 + 珊瑚红",         &ApplyCinder },
-    { "spectrum",       "Adobe Spectrum", "原版", "Adobe 设计系统",          &ApplySpectrum },
-    { "enemymouse",     "Enemy Mouse",    "原版", "紫调深色",                &ApplyEnemymouse },
-    { "ledsynthmaster", "Led Synthmaster","原版", "LED 控制台",              &ApplyLedSynthmaster },
-    { "dougblinks",     "Dougblinks",     "原版", "高对比深色",              &ApplyDougblinks },
-    { "classic",        "Classic",        "原版", "ImGui 经典",              &ApplyClassic },
-    { "dark",           "Dark",           "原版", "ImGui 深色",              &ApplyDark },
-    { "light",          "Light",          "原版", "ImGui 浅色",              &ApplyLight },
+    { "walnut_default", "Walnut Default", "Built-in",    "Default host style",            &ApplyWalnutDefault },
+    { "cinder",         "Cinder",         "Built-in",    "Dark slate + coral red",        &ApplyCinder },
+    { "spectrum",       "Adobe Spectrum", "Built-in",    "Adobe design system",           &ApplySpectrum },
+    { "enemymouse",     "Enemy Mouse",    "Built-in",    "Purple-tinted dark",            &ApplyEnemymouse },
+    { "ledsynthmaster", "Led Synthmaster","Built-in",    "LED console",                   &ApplyLedSynthmaster },
+    { "dougblinks",     "Dougblinks",     "Built-in",    "High-contrast dark",            &ApplyDougblinks },
+    { "classic",        "Classic",        "Built-in",    "ImGui classic",                 &ApplyClassic },
+    { "dark",           "Dark",           "Built-in",    "ImGui dark",                    &ApplyDark },
+    { "light",          "Light",          "Built-in",    "ImGui light",                   &ApplyLight },
 
-    // 开源配色
-    { "dracula",        "Dracula",        "开源", "紫粉，官方色板",          &ApplyDracula },
-    { "nord",           "Nord",           "开源", "北欧冷蓝灰",              &ApplyNord },
-    { "one_dark",       "One Dark Pro",   "开源", "Atom 经典深色",           &ApplyOneDark },
-    { "tokyo_night",    "Tokyo Night",    "开源", "深蓝夜色",                &ApplyTokyoNight },
-    { "catppuccin",     "Catppuccin",     "开源", "柔和紫，低对比",          &ApplyCatppuccinMocha },
-    { "gruvbox",        "Gruvbox",        "开源", "复古暖色",                &ApplyGruvboxDark },
-    { "everforest",     "Everforest",     "开源", "森林绿，护眼",            &ApplyEverforest },
-    { "ayu",            "Ayu Dark",       "开源", "深底 + 暖橙",             &ApplyAyuDark },
-    { "material",       "Material Ocean", "开源", "深海蓝",                  &ApplyMaterialOcean },
-    { "monokai",        "Monokai",        "开源", "高饱和绿",                &ApplyMonokai },
-    { "solarized_dark", "Solarized Dark", "开源", "Solarized 深色",          &ApplySolarizedDark },
-    { "solarized_light","Solarized Light","开源", "Solarized 浅色",          &ApplySolarizedLight },
+    { "dracula",        "Dracula",        "Open Source", "Purple & pink official palette", &ApplyDracula },
+    { "nord",           "Nord",           "Open Source", "Arctic cool slate blue",         &ApplyNord },
+    { "one_dark",       "One Dark Pro",   "Open Source", "Classic Atom dark",              &ApplyOneDark },
+    { "tokyo_night",    "Tokyo Night",    "Open Source", "Deep night blue",                &ApplyTokyoNight },
+    { "catppuccin",     "Catppuccin",     "Open Source", "Soft pastel purple, low contrast",&ApplyCatppuccinMocha },
+    { "gruvbox",        "Gruvbox",        "Open Source", "Retro warm tones",               &ApplyGruvboxDark },
+    { "everforest",     "Everforest",     "Open Source", "Eye-friendly forest green",      &ApplyEverforest },
+    { "ayu",            "Ayu Dark",       "Open Source", "Dark base + warm orange",        &ApplyAyuDark },
+    { "material",       "Material Ocean", "Open Source", "Deep ocean blue",                &ApplyMaterialOcean },
+    { "monokai",        "Monokai",        "Open Source", "Vibrant green & accents",        &ApplyMonokai },
+    { "solarized_dark", "Solarized Dark", "Open Source", "Solarized dark",                 &ApplySolarizedDark },
+    { "solarized_light","Solarized Light","Open Source", "Solarized light",                &ApplySolarizedLight },
 
-    // 特殊效果
-    { "glass",          "Glass",          "特殊", "半透明 + 描边 + 大圆角",  &ApplyGlass },
-    { "cyberpunk",      "Cyberpunk",      "特殊", "霓虹紫 + 品红",           &ApplyCyberpunk },
-    { "high_contrast",  "High Contrast",  "特殊", "纯黑 + 荧光绿",           &ApplyHighContrast },
+    { "glass",          "Glass",          "Special",     "Translucent + border + large rounding", &ApplyGlass },
+    { "cyberpunk",      "Cyberpunk",      "Special",     "Neon purple + magenta",                 &ApplyCyberpunk },
+    { "high_contrast",  "High Contrast",  "Special",     "Pure black + neon green",               &ApplyHighContrast },
 };
 
 constexpr int kThemeCount = (int)(sizeof(kThemes) / sizeof(kThemes[0]));
 
-// ---------------------------------------------------------------------------
-// 可调参数：主题只决定配色，字号/间距/圆角由这里的值覆盖
-// ---------------------------------------------------------------------------
-
+// 保存当前主题编号、颜色调节、几何参数及字体配置
 struct Settings
 {
     int   theme    = 0;
     bool  invert   = false;
-    float alpha    = 1.00f;   // 透明度
-    float scale    = 1.00f;   // 字号整体缩放
-    float spacing  = 8.0f;    // 控件间距
-    float framePad = 8.0f;    // 输入框内边距
-    float winPad   = 10.0f;   // 窗口内边距
-    float rounding = 6.0f;    // 圆角
-    bool  overrideGeom = true; // 关掉则沿用主题自带几何
-    std::string fontPath;     // 字体文件（空 = 系统默认）
-    float fontPx = 18.0f;     // 字号（像素）
+    float alpha    = 1.00f;
+    float scale    = 1.00f;
+    float spacing  = 8.0f;
+    float framePad = 8.0f;
+    float winPad   = 10.0f;
+    float rounding = 6.0f;
+    bool  overrideGeom = true;
+    std::string fontPath;
+    float fontPx = 18.0f;
 };
 
+// 记录字体文件的 UTF-8 路径与展示名称
 struct FontEntry
 {
     std::string path;
@@ -822,13 +773,14 @@ struct FontEntry
 };
 
 std::vector<FontEntry> g_Fonts;
-int  g_FontIndex = -1;        // -1 = 系统默认
+int  g_FontIndex = -1;
 char g_FontFilter[64] = {};
 
 Settings g_Set;
 std::string g_Filter;
 char        g_Status[160] = {};
 
+// 格式化写入全局状态提示字符串
 void SetStatus(const char *fmt, ...)
 {
     va_list args;
@@ -837,34 +789,12 @@ void SetStatus(const char *fmt, ...)
     va_end(args);
 }
 
-bool ThemeMatches(const Theme &t, const char *kind)
-{
-    if (kind && strcmp(kind, t.kind) != 0)
-        return false;
-
-    if (g_Filter.empty())
-        return true;
-
-    auto lower = [](std::string s) {
-        std::transform(s.begin(), s.end(), s.begin(),
-                       [](unsigned char c) { return (char)std::tolower(c); });
-        return s;
-    };
-
-    const std::string hay = lower(std::string(t.name) + " " + t.kind + " " + t.note + " " + t.id);
-    return hay.find(lower(g_Filter)) != std::string::npos;
-}
-
-// ---------------------------------------------------------------------------
-// 字体：枚举系统字体 + 请求宿主重建图集
-// ---------------------------------------------------------------------------
-
 static const char *kFontNames[][2] = {
-    { "msyh",    "微软雅黑" },
-    { "msyhbd",  "微软雅黑 Bold" },
-    { "simhei",  "黑体" },
-    { "simsun",  "宋体" },
-    { "simkai",  "楷体" },
+    { "msyh",    "Microsoft YaHei" },
+    { "msyhbd",  "Microsoft YaHei Bold" },
+    { "simhei",  "SimHei" },
+    { "simsun",  "SimSun" },
+    { "simkai",  "KaiTi" },
     { "consola", "Consolas" },
     { "segoeui", "Segoe UI" },
     { "seguiemj","Segoe UI Emoji" },
@@ -876,6 +806,10 @@ static const char *kFontNames[][2] = {
     { "times",   "Times New Roman" },
 };
 
+// ----------------------------------------------------------------------------
+// 系统字体扫描与加载
+// ----------------------------------------------------------------------------
+// 将字体文件主名映射为可读展示名称，未命中时回退原文件名
 std::string FriendlyFontName(const std::string &stem)
 {
     for (const auto &kv : kFontNames)
@@ -884,7 +818,8 @@ std::string FriendlyFontName(const std::string &stem)
     return stem;
 }
 
-void ScanFontDir(const std::string &dir, std::vector<FontEntry> &out)
+// 扫描指定目录中的 ttf/ttc/otf 字体并转换为 UTF-8 条目
+void ScanFontDir(const std::filesystem::path &dir, std::vector<FontEntry> &out)
 {
     std::error_code ec;
     if (!std::filesystem::is_directory(dir, ec))
@@ -897,63 +832,65 @@ void ScanFontDir(const std::string &dir, std::vector<FontEntry> &out)
         if (!entry.is_regular_file(ec))
             continue;
 
-        std::string ext = entry.path().extension().string();
-        std::transform(ext.begin(), ext.end(), ext.begin(),
-                       [](unsigned char c) { return (char)std::tolower(c); });
+        const std::string ext = rui::ToLower(rui::WideToUtf8(entry.path().extension().wstring()));
         if (ext != ".ttf" && ext != ".ttc" && ext != ".otf")
             continue;
 
         FontEntry fe;
-        fe.path = entry.path().string();
-        fe.name = FriendlyFontName(entry.path().stem().string());
+        fe.path = rui::PathToUtf8(entry.path());
+        fe.name = FriendlyFontName(rui::WideToUtf8(entry.path().stem().wstring()));
         out.push_back(std::move(fe));
     }
 }
 
+// 枚举系统与用户字体目录并排序，同时匹配当前配置的字体索引
 void ScanFonts()
 {
+    // 仅在首次扫描列表为空时执行枚举，避免重复遍历系统字体目录
     if (!g_Fonts.empty())
         return;
 
-    char winDir[MAX_PATH] = {};
-    if (GetWindowsDirectoryA(winDir, MAX_PATH))
-        ScanFontDir(std::string(winDir) + "\\Fonts", g_Fonts);
+    wchar_t winDir[MAX_PATH] = {};
+    const UINT n = GetWindowsDirectoryW(winDir, MAX_PATH);
+    if (n > 0 && n < MAX_PATH)
+        ScanFontDir(std::filesystem::path(winDir) / L"Fonts", g_Fonts);
 
-    if (const char *local = std::getenv("LOCALAPPDATA"))
-        ScanFontDir(std::string(local) + "\\Microsoft\\Windows\\Fonts", g_Fonts);
+    wchar_t *localBuf = nullptr;
+    size_t localLen = 0;
+    // 使用 _wdupenv_s 安全读取环境变量并在使用后释放缓冲区
+    if (_wdupenv_s(&localBuf, &localLen, L"LOCALAPPDATA") == 0 && localBuf)
+    {
+        if (localBuf[0])
+            ScanFontDir(std::filesystem::path(localBuf) / L"Microsoft" / L"Windows" / L"Fonts", g_Fonts);
+        free(localBuf);
+    }
 
     std::sort(g_Fonts.begin(), g_Fonts.end(),
               [](const FontEntry &a, const FontEntry &b) { return a.name < b.name; });
 
-    auto lower = [](std::string s) {
-        std::transform(s.begin(), s.end(), s.begin(),
-                       [](unsigned char c) { return (char)std::tolower(c); });
-        return s;
-    };
-
+    const std::string targetLower = rui::ToLower(g_Set.fontPath);
     for (int i = 0; i < (int)g_Fonts.size(); ++i)
-        if (lower(g_Fonts[(size_t)i].path) == lower(g_Set.fontPath))
+        if (rui::ToLower(g_Fonts[(size_t)i].path) == targetLower)
             g_FontIndex = i;
 }
 
+// 通过宿主接口请求重载当前选中的字体文件与字号
 void RequestFontApply()
 {
     const RuiHostApi *api = rui::Host();
     if (!api || !api->font_reload)
         return;
 
-    // 有明确索引就用索引；否则沿用已保存的路径（可能是本次未枚举到的字体）
     if (g_FontIndex >= 0 && g_FontIndex < (int)g_Fonts.size())
         g_Set.fontPath = g_Fonts[(size_t)g_FontIndex].path;
 
     api->font_reload(g_Set.fontPath.c_str(), g_Set.fontPx);
 }
 
-// ---------------------------------------------------------------------------
-// 应用：复位 → 主题 → 自定义几何 → 反色 → 透明度
-// ---------------------------------------------------------------------------
-
-// 相对亮度（WCAG）
+// ----------------------------------------------------------------------------
+// 颜色对比度计算与主题应用
+// ----------------------------------------------------------------------------
+// 计算颜色经分段伽马校正后的相对亮度值
 float Luma(const ImVec4 &c)
 {
     auto f = [](float v) {
@@ -962,6 +899,7 @@ float Luma(const ImVec4 &c)
     return 0.2126f * f(c.x) + 0.7152f * f(c.y) + 0.0722f * f(c.z);
 }
 
+// 计算两颜色相对亮度的对比度比值
 float Contrast(const ImVec4 &a, const ImVec4 &b)
 {
     const float la = Luma(a), lb = Luma(b);
@@ -969,13 +907,14 @@ float Contrast(const ImVec4 &a, const ImVec4 &b)
     return (hi + 0.05f) / (lo + 0.05f);
 }
 
-// 可读性守卫：文字与背景对比度不足时，把背景朝远离文字亮度的方向推
+// 迭代调暗或提亮背景色直至与前景文字满足最小对比度
 void EnsureReadable(ImVec4 &bg, const ImVec4 &fg, float minContrast)
 {
     if (Contrast(fg, bg) >= minContrast)
         return;
 
-    const bool darken = (Luma(fg) > 0.4f);   // 文字偏亮 → 背景压暗；反之提亮
+    // 前景色较亮时压暗背景，反之提亮背景，最多迭代 24 次兜底
+    const bool darken = (Luma(fg) > 0.4f);
     for (int i = 0; i < 24 && Contrast(fg, bg) < minContrast; ++i)
     {
         const float k = darken ? 0.90f : 1.12f;
@@ -985,15 +924,16 @@ void EnsureReadable(ImVec4 &bg, const ImVec4 &fg, float minContrast)
     }
 }
 
+// 基于当前配置重建 ImGui 样式、几何尺寸、反色与可读性并缓存快照
 void ApplyCurrent()
 {
     ImGuiStyle &s = ImGui::GetStyle();
+    // 先恢复默认样式再叠加主题回调，防止跨主题切换时残留旧样式属性
     s = g_DefaultStyle;
 
     if (g_Set.theme >= 0 && g_Set.theme < kThemeCount && kThemes[g_Set.theme].apply)
         kThemes[g_Set.theme].apply();
 
-    // 字号缩放（字体图集由宿主持有，这里只做整体缩放）
     ImGui::GetIO().FontGlobalScale = g_Set.scale;
 
     if (g_Set.overrideGeom)
@@ -1008,6 +948,7 @@ void ApplyCurrent()
         s.PopupRounding     = r;
         s.TabRounding       = r;
         s.ScrollbarRounding = r;
+        // 限制控件与滑块圆角上限为 6.0f 以保持紧凑控件外观
         s.FrameRounding     = r > 6.0f ? 6.0f : r;
         s.GrabRounding      = r > 6.0f ? 6.0f : r;
     }
@@ -1019,6 +960,7 @@ void ApplyCurrent()
             ImVec4 &col = s.Colors[i];
             float H = 0.0f, S = 0.0f, V = 0.0f;
             ImGui::ColorConvertRGBtoHSV(col.x, col.y, col.z, H, S, V);
+            // 仅对低饱和度灰度通道执行明度反转，保留原有彩色色相
             if (S < 0.1f)
                 V = 1.0f - V;
             ImGui::ColorConvertHSVtoRGB(H, S, V, col.x, col.y, col.z);
@@ -1033,16 +975,10 @@ void ApplyCurrent()
         {
             ImVec4 &col = s.Colors[i];
             if (col.w < 1.0f)
-            {
-                col.x *= g_Set.alpha;
-                col.y *= g_Set.alpha;
-                col.z *= g_Set.alpha;
                 col.w *= g_Set.alpha;
-            }
         }
     }
 
-    // 可读性守卫：保证文字在任何主题的背景上都读得清
     {
         const ImVec4 fg = s.Colors[ImGuiCol_Text];
         const ImGuiCol bgs[] = {
@@ -1051,6 +987,7 @@ void ApplyCurrent()
             ImGuiCol_Tab,      ImGuiCol_TabActive, ImGuiCol_TabHovered,
             ImGuiCol_TabUnfocusedActive, ImGuiCol_MenuBarBg, ImGuiCol_TitleBgActive,
         };
+        // 强制修正主要背景色与文本色的对比度不低于 2.6，保证界面可读
         for (ImGuiCol idx : bgs)
             EnsureReadable(s.Colors[idx], fg, 2.6f);
     }
@@ -1059,6 +996,7 @@ void ApplyCurrent()
     g_HasSnapshot  = true;
 }
 
+// 检测当前 ImGuiStyle 是否被外部修改或尚未建立样式快照
 bool StyleChangedExternally()
 {
     if (!g_HasSnapshot)
@@ -1069,6 +1007,7 @@ bool StyleChangedExternally()
     {
         const ImVec4 &a = s.Colors[i];
         const ImVec4 &b = g_AppliedStyle.Colors[i];
+        // 颜色分量容差设为 0.004f 以忽略浮点及色域转换误差
         if (std::fabs(a.x - b.x) > 0.004f || std::fabs(a.y - b.y) > 0.004f ||
             std::fabs(a.z - b.z) > 0.004f || std::fabs(a.w - b.w) > 0.004f)
             return true;
@@ -1078,34 +1017,38 @@ bool StyleChangedExternally()
            std::fabs(s.FrameRounding - g_AppliedStyle.FrameRounding) > 0.5f;
 }
 
-void OnTick(void * /*user*/, float /*dt*/)
+// 周期性检查样式是否偏离当前快照并在需要时重新应用
+void OnTick(void *  , float  )
 {
     if (StyleChangedExternally())
         ApplyCurrent();
 }
 
-// ---------------------------------------------------------------------------
-// 持久化
-// ---------------------------------------------------------------------------
-
+// ----------------------------------------------------------------------------
+// 配置持久化读写
+// ----------------------------------------------------------------------------
+// 确保配置目录存在并将当前主题与字体参数以键值对写入磁盘
 void SaveSettings()
 {
     const std::string path = SettingsPath();
     if (path.empty())
         return;
 
+    const std::filesystem::path fpath = rui::Utf8Path(path);
     std::error_code ec;
-    std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
+    std::filesystem::create_directories(fpath.parent_path(), ec);
 
-    FILE *f = nullptr;
-    if (fopen_s(&f, path.c_str(), "wb") != 0 || !f)
+    // 使用 OpenUtf8File 处理含非 ASCII 字符的配置文件路径
+    FILE *f = rui::OpenUtf8File(path, L"wb");
+    if (!f)
     {
-        SetStatus("保存失败");
+        SetStatus("Save failed");
         return;
     }
 
+    const int themeIdx = std::clamp(g_Set.theme, 0, kThemeCount - 1);
     fprintf(f, "# ui_theme — written by the UI Theme plugin\n");
-    fprintf(f, "theme: %s\n", kThemes[g_Set.theme].id);
+    fprintf(f, "theme: %s\n", kThemes[themeIdx].id);
     fprintf(f, "invert: %d\n", g_Set.invert ? 1 : 0);
     fprintf(f, "alpha: %.3f\n", g_Set.alpha);
     fprintf(f, "scale: %.3f\n", g_Set.scale);
@@ -1120,14 +1063,15 @@ void SaveSettings()
     fclose(f);
 }
 
+// 从 UTF-8 配置路径打开文件以加载持久化设置
 void LoadSettings()
 {
     const std::string path = SettingsPath();
     if (path.empty())
         return;
 
-    FILE *f = nullptr;
-    if (fopen_s(&f, path.c_str(), "rb") != 0 || !f)
+    FILE *f = rui::OpenUtf8File(path, L"rb");
+    if (!f)
         return;
 
     char line[512];
@@ -1141,12 +1085,8 @@ void LoadSettings()
         if (colon == std::string::npos)
             continue;
 
-        std::string key = s.substr(0, colon);
-        std::string val = s.substr(colon + 1);
-        key.erase(0, key.find_first_not_of(" \t\r\n"));
-        key.erase(key.find_last_not_of(" \t\r\n") + 1);
-        val.erase(0, val.find_first_not_of(" \t\r\n"));
-        val.erase(val.find_last_not_of(" \t\r\n") + 1);
+        const std::string key = rui::Trim(s.substr(0, colon));
+        const std::string val = rui::Trim(s.substr(colon + 1));
 
         if (key == "theme")
         {
@@ -1168,18 +1108,19 @@ void LoadSettings()
     fclose(f);
 }
 
-// ---------------------------------------------------------------------------
-// 面板（两栏：左列表 / 右属性）
-// ---------------------------------------------------------------------------
-
+// ----------------------------------------------------------------------------
+// 主题色板缓存与界面绘制
+// ----------------------------------------------------------------------------
 ImVec4 g_Swatch[kThemeCount][4];
 bool   g_SwatchReady = false;
 
+// 惰性生成所有主题的四色预览色板并缓存到全局数组
 void EnsureSwatches()
 {
     if (g_SwatchReady)
         return;
 
+    // 应用主题会覆盖全局 ImGuiStyle，须先备份并在结束后还原
     const ImGuiStyle backup = ImGui::GetStyle();
     for (int i = 0; i < kThemeCount; ++i)
     {
@@ -1196,15 +1137,13 @@ void EnsureSwatches()
 
 void SectionHeader(const char *title)
 {
-    ImGui::Spacing();
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.55f, 0.72f, 1.0f, 1.0f));
-    ImGui::TextUnformatted(title);
+    ImGui::PushStyleColor(ImGuiCol_Text, rui::ui::Color::InfoV4());
+    rui::ui::SectionTitle(title);
     ImGui::PopStyleColor();
-    ImGui::Separator();
     ImGui::Spacing();
 }
 
-// 两列表格：左标签 右控件，避免标签被截断
+// 在双列表格中绘制浮点滑块行并在数值变化时标记变更状态
 void PropRow(const char *label, const char *id, float *value, float lo, float hi,
              const char *fmt, bool *changed)
 {
@@ -1219,24 +1158,19 @@ void PropRow(const char *label, const char *id, float *value, float lo, float hi
         *changed = true;
 }
 
+// 按分类与关键词过滤后绘制单个主题行及四色预览色块
 void DrawThemeRow(int index, int filterKind)
 {
     const Theme &t = kThemes[index];
 
-    // filterKind: 0=全部 1=原版 2=开源 3=特殊
-    static const char *kKinds[] = { "原版", "开源", "特殊" };
+    static const char *kKinds[] = { "Built-in", "Open Source", "Special" };
     if (filterKind > 0 && strcmp(t.kind, kKinds[filterKind - 1]) != 0)
         return;
 
     if (!g_Filter.empty())
     {
-        auto lower = [](std::string s) {
-            std::transform(s.begin(), s.end(), s.begin(),
-                           [](unsigned char c) { return (char)std::tolower(c); });
-            return s;
-        };
-        const std::string hay = lower(std::string(t.name) + " " + t.kind + " " + t.note + " " + t.id);
-        if (hay.find(lower(g_Filter)) == std::string::npos)
+        const std::string hay = rui::ToLower(std::string(t.name) + " " + t.kind + " " + t.note + " " + t.id);
+        if (hay.find(rui::ToLower(g_Filter)) == std::string::npos)
             return;
     }
 
@@ -1245,18 +1179,18 @@ void DrawThemeRow(int index, int filterKind)
 
     ImGui::PushID(index);
 
+    // 先记录光标屏幕坐标再创建 Selectable，供 ImDrawList 叠加绘制
     const ImVec2 rowPos = ImGui::GetCursorScreenPos();
     if (ImGui::Selectable("##row", selected, 0, ImVec2(0.0f, rowH)))
     {
         g_Set.theme = index;
         ApplyCurrent();
         SaveSettings();
-        SetStatus("已应用 %s", t.name);
+        SetStatus("Applied %s", t.name);
     }
 
     ImDrawList *dl = ImGui::GetWindowDrawList();
 
-    // 竖排色条
     for (int k = 0; k < 4; ++k)
         dl->AddRectFilled(ImVec2(rowPos.x + 8.0f + k * 8.0f, rowPos.y + 6.0f),
                           ImVec2(rowPos.x + 14.0f + k * 8.0f, rowPos.y + rowH - 6.0f),
@@ -1273,26 +1207,27 @@ void DrawThemeRow(int index, int filterKind)
     ImGui::PopID();
 }
 
-void DrawThemeWindow(void * /*user*/, int * /*open*/)
+// 绘制主题插件主窗口，包含左侧筛选列表、右侧详情与底部按钮
+void DrawThemeWindow(void *  , int *  )
 {
     EnsureSwatches();
 
+    // 使用负高度 -footerH 为底部分隔线与操作按钮预留空间
     const float footerH = ImGui::GetFrameHeightWithSpacing() + 6.0f;
     const float sideW   = 290.0f;
 
-    // ===================== 左：主题列表 =====================
     if (ImGui::BeginChild("##side", ImVec2(sideW, -footerH), true))
     {
         ImGui::SetNextItemWidth(-1.0f);
         char filter[128];
         strncpy_s(filter, g_Filter.c_str(), sizeof(filter) - 1);
-        if (ImGui::InputTextWithHint("##filter", "搜索主题", filter, sizeof(filter)))
+        if (ImGui::InputTextWithHint("##filter", "Search themes...", filter, sizeof(filter)))
             g_Filter = filter;
 
         ImGui::Spacing();
 
         static int s_Kind = 0;
-        static const char *kTabs[] = { "全部", "原版", "开源", "特殊" };
+        static const char *kTabs[] = { "All", "Built-in", "Open Source", "Special" };
         for (int i = 0; i < 4; ++i)
         {
             if (i) ImGui::SameLine();
@@ -1314,7 +1249,6 @@ void DrawThemeWindow(void * /*user*/, int * /*open*/)
 
     ImGui::SameLine();
 
-    // ===================== 右：属性 =====================
     if (ImGui::BeginChild("##detail", ImVec2(0, -footerH), true))
     {
         const Theme &t = kThemes[g_Set.theme];
@@ -1325,7 +1259,6 @@ void DrawThemeWindow(void * /*user*/, int * /*open*/)
         ImGui::PopStyleColor();
         ImGui::TextDisabled("%s · %s", t.kind, t.note);
 
-        // 大色板
         for (int k = 0; k < 4; ++k)
         {
             if (k) ImGui::SameLine();
@@ -1345,55 +1278,52 @@ void DrawThemeWindow(void * /*user*/, int * /*open*/)
             ImGui::TableSetupColumn("k", ImGuiTableColumnFlags_WidthFixed, 108.0f);
             ImGui::TableSetupColumn("v", ImGuiTableColumnFlags_WidthStretch);
 
-            SectionHeader("外观");
+            SectionHeader("Appearance");
             ImGui::TableNextRow();
             ImGui::TableSetColumnIndex(0);
             ImGui::AlignTextToFramePadding();
-            ImGui::TextUnformatted("反色");
+            ImGui::TextUnformatted("Invert");
             ImGui::TableSetColumnIndex(1);
             if (ImGui::Checkbox("##invert", &g_Set.invert))
                 changed = true;
 
-            PropRow("透明度", "##alpha", &g_Set.alpha, 0.3f, 1.0f, "%.2f", &changed);
+            PropRow("Opacity", "##alpha", &g_Set.alpha, 0.3f, 1.0f, "%.2f", &changed);
 
-            SectionHeader("字体");
+            SectionHeader("Typography");
 
             ImGui::TableNextRow();
             ImGui::TableSetColumnIndex(0);
             ImGui::AlignTextToFramePadding();
-            ImGui::TextUnformatted("字族");
+            ImGui::TextUnformatted("Font");
             ImGui::TableSetColumnIndex(1);
 
             {
                 const char *cur = (g_FontIndex >= 0 && g_FontIndex < (int)g_Fonts.size())
                                 ? g_Fonts[(size_t)g_FontIndex].name.c_str()
-                                : "系统默认";
+                                : "System Default";
                 ImGui::SetNextItemWidth(-1.0f);
                 if (ImGui::BeginCombo("##font", cur))
                 {
-                    if (ImGui::InputTextWithHint("##fontfilter", "筛选字体", g_FontFilter, sizeof(g_FontFilter)))
+                    if (ImGui::InputTextWithHint("##fontfilter", "Filter fonts...", g_FontFilter, sizeof(g_FontFilter)))
                     {
-                        // 输入即过滤，无需额外状态
                     }
 
-                    if (ImGui::Selectable("系统默认", g_FontIndex < 0))
+                    if (ImGui::Selectable("System Default", g_FontIndex < 0))
                     {
                         g_FontIndex = -1;
+                        g_Set.fontPath.clear();
                         RequestFontApply();
                         SaveSettings();
+                        SetStatus("Font: System Default");
                     }
 
-                    std::string needle = g_FontFilter;
-                    std::transform(needle.begin(), needle.end(), needle.begin(),
-                                   [](unsigned char c) { return (char)std::tolower(c); });
+                    const std::string needle = rui::ToLower(g_FontFilter);
 
                     if (ImGui::BeginChild("##fontlist", ImVec2(0, 220.0f)))
                     {
                         for (int i = 0; i < (int)g_Fonts.size(); ++i)
                         {
-                            std::string hay = g_Fonts[(size_t)i].name;
-                            std::transform(hay.begin(), hay.end(), hay.begin(),
-                                           [](unsigned char c) { return (char)std::tolower(c); });
+                            const std::string hay = rui::ToLower(g_Fonts[(size_t)i].name);
                             if (!needle.empty() && hay.find(needle) == std::string::npos)
                                 continue;
 
@@ -1403,7 +1333,7 @@ void DrawThemeWindow(void * /*user*/, int * /*open*/)
                                 g_FontIndex = i;
                                 RequestFontApply();
                                 SaveSettings();
-                                SetStatus("字体：%s", g_Fonts[(size_t)i].name.c_str());
+                                SetStatus("Font: %s", g_Fonts[(size_t)i].name.c_str());
                             }
                             ImGui::PopID();
                         }
@@ -1416,31 +1346,31 @@ void DrawThemeWindow(void * /*user*/, int * /*open*/)
             ImGui::TableNextRow();
             ImGui::TableSetColumnIndex(0);
             ImGui::AlignTextToFramePadding();
-            ImGui::TextUnformatted("字号");
+            ImGui::TextUnformatted("Font Size");
             ImGui::TableSetColumnIndex(1);
             ImGui::SetNextItemWidth(-1.0f);
             if (ImGui::SliderFloat("##fontpx", &g_Set.fontPx, 12.0f, 30.0f, "%.0f px"))
             {
-                // 拖动时实时预览（宿主按帧排队，取消拖动时落盘）
                 RequestFontApply();
             }
+            // 仅在滑块结束编辑后保存配置，避免拖动期间逐帧触发磁盘写入
             if (ImGui::IsItemDeactivatedAfterEdit())
                 SaveSettings();
 
-            PropRow("缩放补偿", "##scale", &g_Set.scale, 0.7f, 1.6f, "%.2f×", &changed);
+            PropRow("Scale", "##scale", &g_Set.scale, 0.7f, 1.6f, "%.2fx", &changed);
 
-            SectionHeader("间距");
-            PropRow("控件间距", "##spacing", &g_Set.spacing, 2.0f, 20.0f, "%.0f px", &changed);
-            PropRow("输入内边距", "##framepad", &g_Set.framePad, 2.0f, 16.0f, "%.0f px", &changed);
-            PropRow("窗口内边距", "##winpad", &g_Set.winPad, 2.0f, 24.0f, "%.0f px", &changed);
+            SectionHeader("Spacing");
+            PropRow("Item Spacing", "##spacing", &g_Set.spacing, 2.0f, 20.0f, "%.0f px", &changed);
+            PropRow("Frame Padding", "##framepad", &g_Set.framePad, 2.0f, 16.0f, "%.0f px", &changed);
+            PropRow("Window Padding", "##winpad", &g_Set.winPad, 2.0f, 24.0f, "%.0f px", &changed);
 
-            SectionHeader("形状");
-            PropRow("圆角", "##rounding", &g_Set.rounding, 0.0f, 16.0f, "%.0f px", &changed);
+            SectionHeader("Shape");
+            PropRow("Rounding", "##rounding", &g_Set.rounding, 0.0f, 16.0f, "%.0f px", &changed);
 
             ImGui::TableNextRow();
             ImGui::TableSetColumnIndex(0);
             ImGui::AlignTextToFramePadding();
-            ImGui::TextUnformatted("覆盖主题");
+            ImGui::TextUnformatted("Override Theme");
             ImGui::TableSetColumnIndex(1);
             if (ImGui::Checkbox("##override", &g_Set.overrideGeom))
                 changed = true;
@@ -1449,76 +1379,65 @@ void DrawThemeWindow(void * /*user*/, int * /*open*/)
         }
 
         if (changed)
-        {
             ApplyCurrent();
-            g_SwatchReady = false;   // 主题未变，但保险起见重算
-            EnsureSwatches();
-        }
     }
     ImGui::EndChild();
 
-    // ===================== 底部操作条 =====================
     ImGui::Separator();
-    if (ImGui::Button("应用", ImVec2(90, 0)))
+    if (ImGui::Button("Apply", ImVec2(90, 0)))
     {
         ApplyCurrent();
-        SetStatus("已应用 %s", kThemes[g_Set.theme].name);
+        SetStatus("Applied %s", kThemes[g_Set.theme].name);
     }
     ImGui::SameLine();
-    if (ImGui::Button("保存", ImVec2(90, 0)))
+    if (ImGui::Button("Save", ImVec2(90, 0)))
     {
         SaveSettings();
-        SetStatus("已保存到 theme.yaml");
+        SetStatus("Saved to theme.yaml");
     }
     ImGui::SameLine();
-    if (ImGui::Button("重置", ImVec2(90, 0)))
+    if (ImGui::Button("Reset", ImVec2(90, 0)))
     {
         g_Set = Settings{};
+        g_FontIndex = -1;
         ApplyCurrent();
+        RequestFontApply();
         SaveSettings();
-        SetStatus("已恢复默认");
+        SetStatus("Restored defaults");
     }
     ImGui::SameLine();
     ImGui::TextDisabled("%s", g_Status);
 }
 
-} // namespace
+}
 
+// ----------------------------------------------------------------------------
+// 插件生命周期与宿主注册
+// ----------------------------------------------------------------------------
+// 初始化插件，加载配置、扫描字体并向宿主注册界面与定时回调
 RUI_PLUGIN_SETUP("UI Theme",
                  "Robot-UI",
-                 "界面风格插件：24 套主题（原版 9 / 开源配色 12 / 特殊效果 3），"
-                 "可调字号缩放、控件间距、内边距、圆角、反色与透明度。\n"
+                 "UI Theme plugin: 24 themes (9 built-in / 12 open-source / 3 special), "
+                 "with customizable font size, scale, spacing, padding, rounding, invert, and opacity.\n"
                  "\n"
-                 "风格主权在插件：启用时接管界面样式，停用后宿主退回自己的默认风格。\n"
-                 "配置保存在插件目录的 data/theme.yaml。",
+                 "The plugin owns the UI style while enabled; disabling it restores the host default style.\n"
+                 "Settings are saved to data/theme.yaml in the plugin directory.",
                  ROBOTUI_PLUGIN_HOST_VERSION)
 {
     const RuiHostApi *api = rui::Host();
     if (!api)
         return;
 
-    g_Host = api;
+    // 在应用主题前备份宿主初始 ImGuiStyle，供卸载或停用时恢复
     g_DefaultStyle = ImGui::GetStyle();
 
     LoadSettings();
     ScanFonts();
     ApplyCurrent();
 
-    // 应用上次选择的字体（宿主在下一帧重建图集）。
-    // 注意：只有明确保存过字体路径才请求，避免误用列表第 0 项。
-    if (!g_Set.fontPath.empty())
-    {
-        if (g_FontIndex < 0)
-        {
-            const RuiHostApi *a = rui::Host();
-            if (a && a->font_reload)
-                a->font_reload(g_Set.fontPath.c_str(), g_Set.fontPx);
-        }
-        else
-        {
-            RequestFontApply();
-        }
-    }
+    // 仅在字体路径或字号偏离默认 16px 时触发字体重载
+    if (!g_Set.fontPath.empty() || std::fabs(g_Set.fontPx - 16.0f) > 0.1f)
+        RequestFontApply();
 
     if (api->window_add)
         api->window_add("UI Theme", &DrawThemeWindow, nullptr);
@@ -1527,7 +1446,18 @@ RUI_PLUGIN_SETUP("UI Theme",
         api->tick_add(&OnTick, nullptr, 0.25f);
 }
 
+// 停用插件时重置字体缩放、按需恢复默认字体并清除状态快照
+RUI_PLUGIN_SHUTDOWN_BEGIN()
+{
+    ImGui::GetIO().FontGlobalScale = 1.0f;
+    if (!g_Set.fontPath.empty() || std::fabs(g_Set.fontPx - 16.0f) > 0.1f)
+    {
+        if (const RuiHostApi *api = rui::Host(); api && api->font_reload)
+            api->font_reload("", 16.0f);
+    }
+    g_HasSnapshot = false;
+}
+
 RUI_PLUGIN_IMGUI_SUPPORT()
 
-// 可安全卸载 + 接管界面风格
 RUI_PLUGIN_DECLARE_FLAGS(RUI_PLUGIN_FLAG_SAFE_UNLOAD | RUI_PLUGIN_FLAG_OWNS_STYLE)

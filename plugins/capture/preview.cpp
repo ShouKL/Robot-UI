@@ -1,6 +1,12 @@
-// ==========================================================================
-// preview.cpp — 每个文件一个预览窗口（图片 WIC / 视频 MF）
-// ==========================================================================
+// ============================================================================
+// File   : plugins/capture/preview.cpp
+// Module : Plugin / Capture
+// Brief  : 实现截图图片与录屏视频的多窗口预览界面及媒体解码播放控制
+// Details:
+//   - 在 cappreview 命名空间维护 Preview 列表，调用 WIC DecodeImage 与 Media Foundation IMFSourceReader 解码
+//   - 通过 DrawPreview、DrawFittedImage 与 IconButton 绘制缩放画布、播放控制按钮与进度条
+//   - 实现 OnHostOpenFile、OnTick 与 ShutdownAll，管理宿主窗口生命周期、纹理销毁及 MFShutdown
+// ============================================================================
 #include "preview.h"
 #include "../sdk/rui_plugin.h"
 
@@ -27,15 +33,18 @@ namespace cappreview
 {
     namespace
     {
+        // ----------------------------------------------------------------------------
+        // 内部数据结构与全局状态
+        // ----------------------------------------------------------------------------
+        // 单个媒体预览窗口的上下文状态，持有纹理句柄、像素缓冲及视频播放信息
         struct Preview
         {
-            std::string path;    // UTF-8 全路径
-            std::string title;   // 窗口标题 = 文件名
+            std::string path;
+            std::string title;
             int         handle = -1;
             bool        isVideo = false;
             bool        closeRequested = false;
 
-            // 纹理
             void*       tex = nullptr;
             int         texW = 0;
             int         texH = 0;
@@ -44,10 +53,8 @@ namespace cappreview
             int         height = 0;
             float       zoom = 1.0f;
 
-            // 图片
             std::vector<uint8_t> rgba;
 
-            // 视频
             IMFSourceReader* reader = nullptr;
             DWORD       stream = (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM;
             int         stride = 0;
@@ -61,16 +68,22 @@ namespace cappreview
         std::vector<Preview*> s_items;
         bool s_mfUp = false;
 
+        // ----------------------------------------------------------------------------
+        // 路径与格式辅助函数
+        // ----------------------------------------------------------------------------
+        // 从 UTF-8 文件路径中截取末级文件名作为默认窗口标题
         std::string Utf8FileName(const std::string& path)
         {
             const size_t slash = path.find_last_of("\\/");
             return slash == std::string::npos ? path : path.substr(slash + 1);
         }
 
+        // 将 UTF-8 字符串转换为适用于 Windows API 的 UTF-16 宽字符串
         std::wstring Wide(const std::string& utf8)
         {
             if (utf8.empty())
                 return {};
+            // cbMultiByte 传 -1 时返回长度含末尾空字符，构造 wstring 需减一
             const int n = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, nullptr, 0);
             std::wstring w(n > 0 ? n - 1 : 0, L'\0');
             if (n > 0)
@@ -78,6 +91,7 @@ namespace cappreview
             return w;
         }
 
+        // 按小写文件扩展名判断目标路径是否为支持的视频格式
         bool IsVideoExt(const std::string& path)
         {
             const size_t dot = path.find_last_of('.');
@@ -90,6 +104,10 @@ namespace cappreview
                    ext == "webm" || ext == "wmv" || ext == "m4v";
         }
 
+        // ----------------------------------------------------------------------------
+        // 资源释放与媒体解码
+        // ----------------------------------------------------------------------------
+        // 通过宿主接口销毁预览关联的 GPU 纹理并清零尺寸记录
         void DestroyTexture(Preview* p)
         {
             if (p->tex && rui::Host() && rui::Host()->texture_destroy)
@@ -98,6 +116,7 @@ namespace cappreview
             p->texW = p->texH = 0;
         }
 
+        // 依次释放预览纹理、COM 源读取器及 Preview 实例本身
         void ReleasePreview(Preview* p)
         {
             DestroyTexture(p);
@@ -109,7 +128,7 @@ namespace cappreview
             delete p;
         }
 
-        // ---------------- 图片：WIC ----------------
+        // 通过 WIC 解码首帧图像并统一转换为 32bpp RGBA 像素数据
         bool DecodeImage(const std::wstring& path, std::vector<uint8_t>& out, int& w, int& h)
         {
             IWICImagingFactory* factory = nullptr;
@@ -138,6 +157,7 @@ namespace cappreview
                     }
                 }
             }
+            // 按转换器、帧、解码器、工厂的依赖逆序释放 WIC COM 对象
             if (conv) conv->Release();
             if (frame) frame->Release();
             if (decoder) decoder->Release();
@@ -145,7 +165,7 @@ namespace cappreview
             return ok;
         }
 
-        // ---------------- 视频：Media Foundation ----------------
+        // 按需初始化 Media Foundation，打开视频文件并配置 RGB32 解码输出
         bool OpenVideo(Preview* p)
         {
             if (!s_mfUp)
@@ -158,6 +178,7 @@ namespace cappreview
             IMFByteStream* stream = nullptr;
             if (FAILED(MFCreateAttributes(&attrs, 1)))
                 return false;
+            // 开启视频处理管线以支持源读取器自动完成色彩空间转换
             attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
             if (FAILED(MFCreateFile(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_NOT_EXIST,
                     MF_FILEFLAGS_NONE, Wide(p->path).c_str(), &stream)))
@@ -177,6 +198,7 @@ namespace cappreview
             if (SUCCEEDED(MFCreateMediaType(&outType)) && outType)
             {
                 outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+                // 指定输出子类型为 RGB32，便于后续统一重排为 RGBA 上传纹理
                 outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
                 p->reader->SetCurrentMediaType(p->stream, nullptr, outType);
                 outType->Release();
@@ -194,12 +216,13 @@ namespace cappreview
             PropVariantInit(&var);
             if (SUCCEEDED(p->reader->GetPresentationAttribute((DWORD)MF_SOURCE_READER_MEDIASOURCE,
                     MF_PD_DURATION, &var)) && var.vt == VT_UI8)
+                // Media Foundation 时长单位为 100 纳秒，需除以 1e7 换算为秒
                 p->duration = (double)var.uhVal.QuadPart / 1e7;
             PropVariantClear(&var);
             return p->width > 0 && p->height > 0;
         }
 
-        // 解一帧到 p->rgba
+        // 从源读取器读取下一帧视频样本，锁定缓冲并转为 RGBA 像素数据
         bool ReadVideoFrame(Preview* p)
         {
             if (!p->reader || p->eof || p->paused)
@@ -227,6 +250,7 @@ namespace cappreview
                 LONG srcPitch = 0;
                 IMF2DBuffer* buf2d = nullptr;
                 bool use2D = false;
+                // 优先使用 IMF2DBuffer::Lock2D 获取真实行跨度，失败时回退到 Lock
                 if (SUCCEEDED(buffer->QueryInterface(IID_PPV_ARGS(&buf2d))) && buf2d)
                 {
                     BYTE* scan0 = nullptr;
@@ -249,8 +273,8 @@ namespace cappreview
                 {
                     const int rowBytes = p->width * 4;
                     p->rgba.resize((size_t)rowBytes * p->height);
-                    // 真实行宽：缓冲可能比媒体类型报的大（带对齐 padding）
                     int stride = (srcPitch != 0) ? (int)srcPitch : rowBytes;
+                    // 根据缓冲总字节数与对齐高度反推真实行步幅，兼容未正确上报 pitch 的解码器
                     if (len > 0)
                     {
                         for (int hp = p->height; hp <= p->height + 64; ++hp)
@@ -266,6 +290,7 @@ namespace cappreview
                         }
                     }
                     const int absStride = stride < 0 ? -stride : stride;
+                    // 负 stride 表示自底向上存储的图像行序，拷贝时需垂直翻转
                     const bool flip = stride < 0;
                     for (int y = 0; y < p->height; ++y)
                     {
@@ -277,6 +302,7 @@ namespace cappreview
                         BYTE* drow = p->rgba.data() + (size_t)y * rowBytes;
                         for (int x = 0; x < p->width; ++x)
                         {
+                            // RGB32 实际按 BGRX 排列，逐像素重排为 RGBA 并强制 Alpha 为 255
                             const BYTE b = srow[x * 4 + 0];
                             const BYTE g = srow[x * 4 + 1];
                             const BYTE r = srow[x * 4 + 2];
@@ -292,7 +318,7 @@ namespace cappreview
                     if (!p->loggedFirstFrame)
                     {
                         p->loggedFirstFrame = true;
-                        RUI_LOG_INFO("Video: %s 首帧 %dx%d (stride=%d)", p->title.c_str(),
+                        RUI_LOG_INFO("Video: %s first frame %dx%d (stride=%d)", p->title.c_str(),
                             p->width, p->height, stride);
                     }
                 }
@@ -311,37 +337,40 @@ namespace cappreview
             return ok;
         }
 
-        // ---------------- 绘制 ----------------
-        // ---- codicon 风格矢量图标（VS Code 的 media 图标形状）----
+        // ----------------------------------------------------------------------------
+        // UI 控件与画布渲染
+        // ----------------------------------------------------------------------------
+        // 播放控制栏矢量图标类型枚举
         enum IconKind { IconPlay, IconPause, IconStop, IconPrev, IconNext };
 
+        // 使用 ImDrawList 矢量图元绘制播放控制按钮图标
         void DrawIcon(ImDrawList* dl, IconKind kind, ImVec2 c, float s, ImU32 col)
         {
             switch (kind)
             {
-            case IconPlay:      // 实心三角（codicon: debug-start）
+            case IconPlay:
                 dl->AddTriangleFilled(ImVec2(c.x - s * 0.35f, c.y - s * 0.5f),
                     ImVec2(c.x - s * 0.35f, c.y + s * 0.5f),
                     ImVec2(c.x + s * 0.5f, c.y), col);
                 break;
-            case IconPause:     // 两条竖条（codicon: debug-pause）
+            case IconPause:
                 dl->AddRectFilled(ImVec2(c.x - s * 0.34f, c.y - s * 0.5f),
                     ImVec2(c.x - s * 0.10f, c.y + s * 0.5f), col);
                 dl->AddRectFilled(ImVec2(c.x + s * 0.10f, c.y - s * 0.5f),
                     ImVec2(c.x + s * 0.34f, c.y + s * 0.5f), col);
                 break;
-            case IconStop:      // 实心方块（codicon: debug-stop）
+            case IconStop:
                 dl->AddRectFilled(ImVec2(c.x - s * 0.38f, c.y - s * 0.38f),
                     ImVec2(c.x + s * 0.38f, c.y + s * 0.38f), col);
                 break;
-            case IconPrev:      // 左向三角 + 竖线（上一帧）
+            case IconPrev:
                 dl->AddTriangleFilled(ImVec2(c.x + s * 0.30f, c.y - s * 0.45f),
                     ImVec2(c.x + s * 0.30f, c.y + s * 0.45f),
                     ImVec2(c.x - s * 0.30f, c.y), col);
                 dl->AddRectFilled(ImVec2(c.x - s * 0.44f, c.y - s * 0.45f),
                     ImVec2(c.x - s * 0.30f, c.y + s * 0.45f), col);
                 break;
-            case IconNext:      // 右向三角 + 竖线（下一帧）
+            case IconNext:
                 dl->AddTriangleFilled(ImVec2(c.x - s * 0.30f, c.y - s * 0.45f),
                     ImVec2(c.x - s * 0.30f, c.y + s * 0.45f),
                     ImVec2(c.x + s * 0.30f, c.y), col);
@@ -351,7 +380,7 @@ namespace cappreview
             }
         }
 
-        // 正方形图标按钮（悬停高亮），返回是否点击
+        // 创建带悬停高亮效果的自绘矢量图标按钮并检测点击
         bool IconButton(const char* id, IconKind kind, float size)
         {
             const ImVec2 pos = ImGui::GetCursorScreenPos();
@@ -367,7 +396,7 @@ namespace cappreview
             return clicked;
         }
 
-        // 时间码 mm:ss.t
+        // 将秒数格式化为两位分钟与十分位秒的时间文本
         void FormatTime(char* out, size_t cap, double sec)
         {
             if (sec < 0) sec = 0;
@@ -376,7 +405,7 @@ namespace cappreview
             std::snprintf(out, cap, "%02d:%04.1f", m, s);
         }
 
-        // 让图片按可用区域居中显示
+        // 按可用窗口区域等比居中绘制纹理，自动缩放比例不超过原图尺寸
         void DrawFittedImage(void* tex, int w, int h, float zoom)
         {
             const ImVec2 avail = ImGui::GetContentRegionAvail();
@@ -389,9 +418,11 @@ namespace cappreview
             ImGui::SetCursorScreenPos(ImVec2(pos.x + (avail.x - size.x) * 0.5f,
                 pos.y + (avail.y - size.y) * 0.5f));
             ImGui::Image((ImTextureID)tex, size);
+            // 恢复光标至调用前位置，防止居中偏移影响子窗口内后续布局
             ImGui::SetCursorScreenPos(pos);
         }
 
+        // 驱动视频帧更新、纹理上传与 ImGui 预览窗口完整绘制
         void DrawPreview(Preview* p, int* pOpen)
         {
             const RuiHostApi* api = rui::Host();
@@ -404,9 +435,9 @@ namespace cappreview
             if (p->isVideo)
                 ReadVideoFrame(p);
 
-            // 纹理：尺寸变化就重建（descriptor 会变）
             if (!p->rgba.empty() && api && api->texture_create)
             {
+                // 视频分辨率变化时先销毁旧纹理再重建，尺寸不变则仅增量更新
                 if (p->tex && (p->texW != p->width || p->texH != p->height))
                 {
                     api->texture_destroy(p->tex);
@@ -425,7 +456,6 @@ namespace cappreview
                 p->frameDirty = false;
             }
 
-            // ---- 画面区：黑底居中（播放器观感）----
             const float barH = ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.y * 2;
             const ImVec2 origin = ImGui::GetCursorScreenPos();
             const ImVec2 availAll = ImGui::GetContentRegionAvail();
@@ -433,18 +463,18 @@ namespace cappreview
             ImDrawList* dl = ImGui::GetWindowDrawList();
             dl->AddRectFilled(origin, ImVec2(origin.x + canvasSize.x, origin.y + canvasSize.y),
                 IM_COL32(0, 0, 0, 255));
+            // 禁用滚动条与鼠标滚轮，避免图像缩放或边界溢出触发画布滚动
             ImGui::BeginChild("##canvas", canvasSize, false,
                 ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
             if (p->tex)
                 DrawFittedImage(p->tex, p->width, p->height, p->isVideo ? 1.0f : p->zoom);
             else
             {
-                const char* wait = "等待画面…";
+                const char* wait = "Waiting for frame...";
                 const ImVec2 ts = ImGui::CalcTextSize(wait);
                 ImGui::SetCursorPos(ImVec2((canvasSize.x - ts.x) * 0.5f, (canvasSize.y - ts.y) * 0.5f));
                 ImGui::TextDisabled("%s", wait);
             }
-            // 画面左上角信息（分辨率 / 时长）
             {
                 char info[128];
                 if (p->isVideo)
@@ -456,12 +486,10 @@ namespace cappreview
             }
             ImGui::EndChild();
 
-            // ---- 底部控制条 ----
             if (p->isVideo)
             {
                 if (IconButton("##prev", IconPrev, barH - 4.0f))
                 {
-                    // 后退 1 秒
                     const double target = (std::max)(0.0, p->position - 1.0);
                     if (p->reader)
                     {
@@ -469,6 +497,7 @@ namespace cappreview
                         v.vt = VT_I8; v.hVal.QuadPart = (LONGLONG)(target * 1e7);
                         p->reader->SetCurrentPosition(GUID_NULL, v);
                         PropVariantClear(&v);
+                        // 跳转后清除 eof 标志并立即解码一帧，确保暂停状态下画面同步刷新
                         p->position = target; p->eof = false; ReadVideoFrame(p);
                     }
                 }
@@ -496,7 +525,6 @@ namespace cappreview
                 ImGui::TextDisabled("%s / %s", cur, dur);
                 ImGui::SameLine(0, 10);
 
-                // 进度条：占满剩余宽度
                 const float sliderW = ImGui::GetContentRegionAvail().x - 4.0f;
                 if (sliderW > 40.0f)
                 {
@@ -522,7 +550,7 @@ namespace cappreview
             else
             {
                 ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("缩放");
+                ImGui::TextDisabled("Zoom");
                 ImGui::SameLine();
                 ImGui::SetNextItemWidth(160.0f);
                 ImGui::SliderFloat("##zoom", &p->zoom, 0.1f, 4.0f, "%.2fx");
@@ -530,8 +558,8 @@ namespace cappreview
                 if (ImGui::SmallButton("1:1"))
                     p->zoom = 1.0f;
                 ImGui::SameLine();
-                if (ImGui::SmallButton("适应"))
-                    p->zoom = 1.0f;   // fit 已经是默认行为，这里复位
+                if (ImGui::SmallButton("Fit"))
+                    p->zoom = 1.0f;
             }
         }
 
@@ -540,7 +568,7 @@ namespace cappreview
             DrawPreview(static_cast<Preview*>(user), pOpen);
         }
 
-        // 生成不重复的窗口标题（同名不同文件时加 (2)、(3)…）
+        // 基于基础文件名生成不与现有预览窗口冲突的唯一标题
         std::string UniqueTitle(const std::string& base)
         {
             std::string title = base;
@@ -556,8 +584,12 @@ namespace cappreview
                 title = base + " (" + std::to_string(n) + ")";
             }
         }
-    } // namespace
+    }
 
+    // ----------------------------------------------------------------------------
+    // 宿主回调与生命周期管理
+    // ----------------------------------------------------------------------------
+    // 响应宿主打开文件事件，去重唤醒或新建媒体预览窗口
     void OnHostOpenFile(void* user, const char* pathUtf8)
     {
         (void)user;
@@ -565,7 +597,7 @@ namespace cappreview
         if (!api || !pathUtf8 || !*pathUtf8)
             return;
 
-        // 同一个文件已经开着 → 只置前
+        // 若同一路径已有预览实例，直接激活对应窗口而不重复创建
         for (auto* p : s_items)
         {
             if (p->path == pathUtf8)
@@ -586,14 +618,14 @@ namespace cappreview
         {
             ok = OpenVideo(p);
             if (!ok)
-                RUI_LOG_ERROR("Video: 打不开 %s", p->title.c_str());
+                RUI_LOG_ERROR("Video: failed to open %s", p->title.c_str());
         }
         else
         {
             ok = DecodeImage(Wide(p->path), p->rgba, p->width, p->height);
             p->frameDirty = true;
             if (!ok)
-                RUI_LOG_ERROR("Image: 解不开 %s", p->title.c_str());
+                RUI_LOG_ERROR("Image: failed to decode %s", p->title.c_str());
         }
         if (!ok)
         {
@@ -606,6 +638,7 @@ namespace cappreview
             ReleasePreview(p);
             return;
         }
+        // 向宿主注册窗口失败时需立即释放实例，防止内存与解码器泄漏
         p->handle = api->window_add(p->title.c_str(), &DrawThunk, p);
         if (p->handle < 0)
         {
@@ -621,6 +654,7 @@ namespace cappreview
             RUI_LOG_INFO("Video: %s (%.1fs)", p->title.c_str(), p->duration);
     }
 
+    // 每帧遍历预览列表，移除并释放用户已关闭的预览窗口
     void OnTick(void* user, float dt)
     {
         (void)user;
@@ -629,6 +663,7 @@ namespace cappreview
         for (size_t i = 0; i < s_items.size();)
         {
             Preview* p = s_items[i];
+            // 在帧轮询中延迟销毁关闭窗口，避免在 ImGui 绘制回调内释放自身
             if (!p->closeRequested)
             {
                 ++i;
@@ -641,6 +676,7 @@ namespace cappreview
         }
     }
 
+    // 销毁所有预览窗口及资源，并在需要时关闭 Media Foundation
     void ShutdownAll()
     {
         const RuiHostApi* api = rui::Host();
@@ -657,4 +693,4 @@ namespace cappreview
             s_mfUp = false;
         }
     }
-} // namespace cappreview
+}

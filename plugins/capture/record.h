@@ -1,21 +1,25 @@
+// ============================================================================
+// File   : plugins/capture/record.h
+// Module : Plugin / Capture
+// Brief  : 声明窗口区域录屏的启停控制、运行状态查询与统计读取接口
+// Details:
+//   - 声明 RecordStart，支持指定目标 HWND、输出路径、帧率、码率及可选裁剪区域 (rx, ry, rw, rh)
+//   - 声明 RecordStop、RecordIsActive 与 RecordStats，用于停止录制及获取已录帧数、丢帧数和录制秒数
+// ============================================================================
 #pragma once
-// ============================================================================
-// record.h — 录屏（Desktop Duplication + Media Foundation）
-// ----------------------------------------------------------------------------
-// 为什么不用 WGC：Windows 不允许进程捕获自己的窗口（E_ACCESSDENIED）。
-// 在不引入独立 helper 进程的前提下，Desktop Duplication 是唯一能在同进程内
-// 拿到 GPU 侧帧的方式；代价是只能录「屏幕上可见的区域」。
-// ============================================================================
 
 #include <windows.h>
 #include <string>
 
-// 开始录制窗口客户区；path 为 UTF-16 输出路径
-// region 为屏幕坐标的裁剪矩形（rx,ry,rw,rh）；rw <= 0 表示整窗
+// ----------------------------------------------------------------------------
+// 录屏控制与统计接口
+// ----------------------------------------------------------------------------
+// 启动后台录屏线程，未指定裁剪宽高时默认录制 hwnd 客户区
 bool RecordStart(HWND hwnd, const wchar_t *path, int fps, int bitrateKbps,
                  int rx = 0, int ry = 0, int rw = 0, int rh = 0);
+// 请求停止录屏并阻塞等待后台采集线程安全退出
 void RecordStop();
 bool RecordIsActive();
 
-// 统计信息（供 UI 显示）
+// 以原子快照读取当前已编码帧数、丢帧数与累计录屏时长
 void RecordStats(int &outFrames, int &outDropped, double &outSeconds);

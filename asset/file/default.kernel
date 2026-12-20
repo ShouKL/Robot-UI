@@ -22,19 +22,17 @@ robot_ui_kernel:
     recent_files:
       - ..\..\..\asset\file\Beyond\Beyond.rbt
       - ..\..\..\asset\file\C2\C2.rbt
-      - ..\..\SchemaTest\SchemaTest.rbt
-      - ..\..\TypedTest\TypedTest.rbt
     open_files:
       []
     active_file: ""
     enabled_plugins:
       - Capture
       - Chinese (Simplified) (简体中文) Language Pack
-      - 数据流监视
+      - Data Flow Monitor
       - Hello Native
       - MAVLink
       - Performance
-      - SLAM 惯导
+      - SLAM INS
       - Snippet Library
       - Thrust Curve Editor
       - UI Theme

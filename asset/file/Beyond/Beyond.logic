@@ -1,8 +1,6 @@
 nodes:
   - id: 215
     type: 44
-    pos_x: -644
-    pos_y: 673
     value: 0
     key_name: XBOX.LSY
     op_mode: 0
@@ -33,8 +31,6 @@ nodes:
     pos_y: 673
   - id: 218
     type: 44
-    pos_x: 347
-    pos_y: 677
     value: 0
     key_name: XBOX.RSY
     op_mode: 0
@@ -65,8 +61,6 @@ nodes:
     pos_y: 677
   - id: 220
     type: 44
-    pos_x: 373
-    pos_y: 1158
     value: 0
     key_name: XBOX.RSX
     op_mode: 0
@@ -97,8 +91,6 @@ nodes:
     pos_y: 1158
   - id: 226
     type: 46
-    pos_x: 1051
-    pos_y: 1243
     value: 0
     key_name: ""
     op_mode: 0
@@ -129,8 +121,6 @@ nodes:
     pos_y: 1243
   - id: 238
     type: 46
-    pos_x: -10
-    pos_y: 99
     value: 0.850000024
     key_name: ""
     op_mode: 0
@@ -161,8 +151,6 @@ nodes:
     pos_y: 99
   - id: 253
     type: 39
-    pos_x: 842
-    pos_y: 133
     value: 1
     key_name: ""
     op_mode: 0
@@ -193,8 +181,6 @@ nodes:
     pos_y: 133
   - id: 280
     type: 47
-    pos_x: -436
-    pos_y: 775
     value: 0.400000006
     key_name: ""
     op_mode: 0
@@ -227,8 +213,6 @@ nodes:
     pos_y: 775
   - id: 281
     type: 38
-    pos_x: -644
-    pos_y: 865
     value: 1
     key_name: ""
     op_mode: 0
@@ -259,8 +243,6 @@ nodes:
     pos_y: 865
   - id: 290
     type: 38
-    pos_x: -628
-    pos_y: 1393
     value: 1
     key_name: ""
     op_mode: 0
@@ -291,8 +273,6 @@ nodes:
     pos_y: 1393
   - id: 291
     type: 47
-    pos_x: -419
-    pos_y: 1319
     value: 0.400000006
     key_name: ""
     op_mode: 0
@@ -325,8 +305,6 @@ nodes:
     pos_y: 1319
   - id: 294
     type: 0
-    pos_x: -100
-    pos_y: 1298
     value: 0
     key_name: ""
     op_mode: 2
@@ -358,8 +336,6 @@ nodes:
     pos_y: 1298
   - id: 302
     type: 38
-    pos_x: 347
-    pos_y: 853
     value: 1
     key_name: ""
     op_mode: 0
@@ -390,8 +366,6 @@ nodes:
     pos_y: 853
   - id: 303
     type: 0
-    pos_x: 859
-    pos_y: 761
     value: 0
     key_name: ""
     op_mode: 2
@@ -423,8 +397,6 @@ nodes:
     pos_y: 761
   - id: 307
     type: 47
-    pos_x: 556
-    pos_y: 795
     value: 0.400000006
     key_name: ""
     op_mode: 0
@@ -457,8 +429,6 @@ nodes:
     pos_y: 795
   - id: 314
     type: 0
-    pos_x: 875
-    pos_y: 1209
     value: 0
     key_name: ""
     op_mode: 2
@@ -490,8 +460,6 @@ nodes:
     pos_y: 1209
   - id: 315
     type: 38
-    pos_x: 363
-    pos_y: 1317
     value: 1
     key_name: ""
     op_mode: 0
@@ -522,8 +490,6 @@ nodes:
     pos_y: 1317
   - id: 317
     type: 47
-    pos_x: 572
-    pos_y: 1275
     value: 0.400000006
     key_name: ""
     op_mode: 0
@@ -556,8 +522,6 @@ nodes:
     pos_y: 1275
   - id: 324
     type: 12
-    pos_x: -332
-    pos_y: 596
     value: 0
     key_name: ""
     op_mode: 0
@@ -588,8 +552,6 @@ nodes:
     pos_y: 596
   - id: 327
     type: 12
-    pos_x: -428
-    pos_y: 1127
     value: 0
     key_name: ""
     op_mode: 0
@@ -620,8 +582,6 @@ nodes:
     pos_y: 1127
   - id: 330
     type: 12
-    pos_x: 553
-    pos_y: 615
     value: 0
     key_name: ""
     op_mode: 0
@@ -652,8 +612,6 @@ nodes:
     pos_y: 615
   - id: 333
     type: 12
-    pos_x: 579
-    pos_y: 1099
     value: 0
     key_name: ""
     op_mode: 0
@@ -684,8 +642,6 @@ nodes:
     pos_y: 1099
   - id: 336
     type: 44
-    pos_x: 236
-    pos_y: 37
     value: 0
     key_name: XBOX.UP
     op_mode: 0
@@ -712,12 +668,10 @@ nodes:
       []
     output_types:
       - 1
-    pos_x: 236
-    pos_y: 37
+    pos_x: 229
+    pos_y: 34
   - id: 339
     type: 44
-    pos_x: 236
-    pos_y: 165
     value: 0
     key_name: XBOX.LEFT
     op_mode: 0
@@ -744,12 +698,10 @@ nodes:
       []
     output_types:
       - 1
-    pos_x: 236
-    pos_y: 165
+    pos_x: 229
+    pos_y: 162
   - id: 343
     type: 44
-    pos_x: 236
-    pos_y: 293
     value: 0
     key_name: XBOX.DOWN
     op_mode: 0
@@ -780,8 +732,6 @@ nodes:
     pos_y: 293
   - id: 406
     type: 44
-    pos_x: 1058
-    pos_y: 20
     value: 0
     key_name: XBOX.UP
     op_mode: 0
@@ -812,8 +762,6 @@ nodes:
     pos_y: 20
   - id: 407
     type: 44
-    pos_x: 1058
-    pos_y: 276
     value: 0
     key_name: XBOX.DOWN
     op_mode: 0
@@ -844,8 +792,6 @@ nodes:
     pos_y: 276
   - id: 425
     type: 46
-    pos_x: 1682
-    pos_y: 137
     value: 0
     key_name: ""
     op_mode: 0
@@ -876,8 +822,6 @@ nodes:
     pos_y: 137
   - id: 441
     type: 20
-    pos_x: -420
-    pos_y: -141
     value: 0
     key_name: ""
     op_mode: 0
@@ -908,8 +852,6 @@ nodes:
     pos_y: -141
   - id: 442
     type: 20
-    pos_x: -422
-    pos_y: 41
     value: 0
     key_name: ""
     op_mode: 0
@@ -940,8 +882,6 @@ nodes:
     pos_y: 41
   - id: 445
     type: 20
-    pos_x: -422
-    pos_y: 217
     value: 0
     key_name: ""
     op_mode: 0
@@ -972,8 +912,6 @@ nodes:
     pos_y: 217
   - id: 448
     type: 20
-    pos_x: -422
-    pos_y: 393
     value: 0
     key_name: ""
     op_mode: 0
@@ -1004,8 +942,6 @@ nodes:
     pos_y: 393
   - id: 459
     type: 49
-    pos_x: 624
-    pos_y: 39
     value: 1
     key_name: ""
     op_mode: 0
@@ -1045,8 +981,6 @@ nodes:
     pos_y: 39
   - id: 461
     type: 20
-    pos_x: 436
-    pos_y: -25
     value: 0
     key_name: ""
     op_mode: 0
@@ -1077,8 +1011,6 @@ nodes:
     pos_y: -25
   - id: 464
     type: 20
-    pos_x: 436
-    pos_y: 149
     value: 0
     key_name: ""
     op_mode: 0
@@ -1109,8 +1041,6 @@ nodes:
     pos_y: 149
   - id: 467
     type: 20
-    pos_x: 436
-    pos_y: 325
     value: 0
     key_name: ""
     op_mode: 0
@@ -1141,8 +1071,6 @@ nodes:
     pos_y: 325
   - id: 477
     type: 44
-    pos_x: 1058
-    pos_y: 147
     value: 0
     key_name: XBOX.LEFT
     op_mode: 0
@@ -1173,8 +1101,6 @@ nodes:
     pos_y: 147
   - id: 478
     type: 49
-    pos_x: 1467
-    pos_y: 39
     value: 0
     key_name: ""
     op_mode: 0
@@ -1214,8 +1140,6 @@ nodes:
     pos_y: 39
   - id: 488
     type: 20
-    pos_x: 1258
-    pos_y: -59
     value: 0
     key_name: ""
     op_mode: 0
@@ -1246,8 +1170,6 @@ nodes:
     pos_y: -59
   - id: 491
     type: 20
-    pos_x: 1258
-    pos_y: 117
     value: 0
     key_name: ""
     op_mode: 0
@@ -1278,8 +1200,6 @@ nodes:
     pos_y: 117
   - id: 494
     type: 20
-    pos_x: 1258
-    pos_y: 291
     value: 0
     key_name: ""
     op_mode: 0
@@ -1310,8 +1230,6 @@ nodes:
     pos_y: 291
   - id: 504
     type: 44
-    pos_x: 1333
-    pos_y: 1017
     value: 0
     key_name: XBOX.VIEW
     op_mode: 0
@@ -1342,8 +1260,6 @@ nodes:
     pos_y: 1017
   - id: 505
     type: 48
-    pos_x: 1717
-    pos_y: 1003
     value: 0
     key_name: ""
     op_mode: 0
@@ -1375,8 +1291,6 @@ nodes:
     pos_y: 1003
   - id: 508
     type: 20
-    pos_x: 1539
-    pos_y: 985
     value: 0
     key_name: ""
     op_mode: 0
@@ -1407,8 +1321,6 @@ nodes:
     pos_y: 985
   - id: 513
     type: 44
-    pos_x: -92
-    pos_y: -597
     value: 0
     key_name: XBOX.MENU
     op_mode: 0
@@ -1439,8 +1351,6 @@ nodes:
     pos_y: -597
   - id: 546
     type: 0
-    pos_x: -116
-    pos_y: 722
     value: 0
     key_name: ""
     op_mode: 2
@@ -1472,8 +1382,6 @@ nodes:
     pos_y: 722
   - id: 550
     type: 46
-    pos_x: 1061
-    pos_y: 787
     value: 0
     key_name: ""
     op_mode: 0
@@ -1504,8 +1412,6 @@ nodes:
     pos_y: 787
   - id: 553
     type: 46
-    pos_x: 85
-    pos_y: 1331
     value: 0
     key_name: ""
     op_mode: 0
@@ -1536,8 +1442,6 @@ nodes:
     pos_y: 1331
   - id: 556
     type: 46
-    pos_x: 69
-    pos_y: 755
     value: 0
     key_name: ""
     op_mode: 0
@@ -1568,8 +1472,6 @@ nodes:
     pos_y: 755
   - id: 559
     type: 48
-    pos_x: 144
-    pos_y: -925
     value: 0
     key_name: ""
     op_mode: 0
@@ -1600,8 +1502,6 @@ nodes:
     pos_y: -925
   - id: 562
     type: 48
-    pos_x: 147.192383
-    pos_y: -733.461426
     value: 0
     key_name: ""
     op_mode: 0
@@ -1632,8 +1532,6 @@ nodes:
     pos_y: -733.461426
   - id: 565
     type: 48
-    pos_x: 144
-    pos_y: -541
     value: 0
     key_name: ""
     op_mode: 0
@@ -1664,8 +1562,6 @@ nodes:
     pos_y: -541
   - id: 568
     type: 48
-    pos_x: 144
-    pos_y: -365
     value: 0
     key_name: ""
     op_mode: 0
@@ -1696,8 +1592,6 @@ nodes:
     pos_y: -365
   - id: 571
     type: 48
-    pos_x: 144
-    pos_y: -189
     value: 0
     key_name: ""
     op_mode: 0
@@ -1728,8 +1622,6 @@ nodes:
     pos_y: -189
   - id: 579
     type: 44
-    pos_x: -634
-    pos_y: 1218
     value: 0
     key_name: XBOX.LSX
     op_mode: 0
@@ -1760,8 +1652,6 @@ nodes:
     pos_y: 1218
   - id: 581
     type: 44
-    pos_x: -634
-    pos_y: 418
     value: 0
     key_name: XBOX.RB
     op_mode: 0
@@ -1792,8 +1682,6 @@ nodes:
     pos_y: 418
   - id: 583
     type: 44
-    pos_x: -634
-    pos_y: 242
     value: 0
     key_name: XBOX.LB
     op_mode: 0
@@ -1824,8 +1712,6 @@ nodes:
     pos_y: 242
   - id: 585
     type: 44
-    pos_x: -634
-    pos_y: 66
     value: 0
     key_name: XBOX.RT
     op_mode: 0
@@ -1856,8 +1742,6 @@ nodes:
     pos_y: 66
   - id: 587
     type: 44
-    pos_x: -634
-    pos_y: -127
     value: 0
     key_name: XBOX.LT
     op_mode: 0
@@ -1888,8 +1772,6 @@ nodes:
     pos_y: -127
   - id: 589
     type: 49
-    pos_x: -240
-    pos_y: 25
     value: 0.850000024
     key_name: ""
     op_mode: 0

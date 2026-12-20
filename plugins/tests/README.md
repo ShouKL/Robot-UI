@@ -28,13 +28,13 @@ cl /nologo /EHsc /std:c++20 /utf-8 ^
 ## 期望输出
 
 ```
-== normal load (host 1.0.0) ==
+== normal load (host 3.0.0) ==
   [log:1] smoke: initializePlugin received HostApi
-  name=Smoke Test author=ci ver=1.0.0 init=1 err=
+  name=Smoke Test author=ci ver=3.0.0 init=1 err=
   [log:1] smoke: shutdownPlugin called
   shutdown done
-== version mismatch (host 2.0.0, expect refusal) ==
-  name=Smoke Test author=ci ver=1.0.0 init=0 err=Version mismatch: plugin requires 1.0.0, host is 2.0.0
+== version mismatch (host 4.0.0, expect refusal) ==
+  name=Smoke Test author=ci ver=3.0.0 init=0 err=Version mismatch: plugin requires 3.0.0, host is 4.0.0
   shutdown done
 == done ==
 ```

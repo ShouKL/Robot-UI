@@ -1,10 +1,12 @@
 // ============================================================================
-// record.cpp — 桌面复制 + Media Foundation 编码
-// ----------------------------------------------------------------------------
-// 线程模型：一个独立工作线程做「抓帧 → 裁剪 → 送编码器」，主线程只读统计。
-// 编码走 MF 的 H.264（有硬件 MFT 时自动用硬件，否则软件）。
+// File   : plugins/capture/record.cpp
+// Module : Plugin / Capture
+// Brief  : 基于 Media Foundation 实现后台线程区域录屏与 H.264 视频编码写入
+// Details:
+//   - 内部 SinkWriter 封装 IMFSinkWriter，配置 H.264 输出与 RGB32 输入流并逐帧垂直翻转写入样本
+//   - RecordLoop 在后台线程按目标帧率节拍抓取窗口区域像素并计算样本时间戳
+//   - 实现 RecordStart、RecordStop、RecordIsActive 与 RecordStats 控制录屏状态并统计帧数与时长
 // ============================================================================
-
 #include "record.h"
 
 #include <d3d11.h>
@@ -31,6 +33,9 @@
 
 namespace {
 
+// ----------------------------------------------------------------------------
+// 全局状态与错误处理
+// ----------------------------------------------------------------------------
 std::atomic<bool> g_Active{ false };
 std::thread       g_Thread;
 std::atomic<int>  g_Frames{ 0 };
@@ -45,10 +50,10 @@ void SetError(const char *msg)
     g_LastError = msg;
 }
 
-// ---------------------------------------------------------------------------
-// 编码器封装
-// ---------------------------------------------------------------------------
-
+// ----------------------------------------------------------------------------
+// Media Foundation 编码封装
+// ----------------------------------------------------------------------------
+// 封装 IMFSinkWriter 实现 BGRA 帧到 H.264 视频流的编码写入
 struct SinkWriter
 {
     IMFSinkWriter    *writer = nullptr;
@@ -56,6 +61,7 @@ struct SinkWriter
     LONGLONG          startTime = 0;
     LONGLONG          frameDuration = 0;
 
+    // 初始化 H.264 输出流与 RGB32 输入格式并启动编码写入会话
     bool Open(const std::wstring &path, int w, int h, int fps, int bitrateKbps)
     {
         if (FAILED(MFCreateSinkWriterFromURL(path.c_str(), nullptr, nullptr, &writer)))
@@ -78,7 +84,7 @@ struct SinkWriter
         IMFMediaType *inType = nullptr;
         MFCreateMediaType(&inType);
         inType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        inType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);   // 编码器内部转 NV12
+        inType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
         inType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         MFSetAttributeSize(inType, MF_MT_FRAME_SIZE, (UINT32)w, (UINT32)h);
         MFSetAttributeRatio(inType, MF_MT_FRAME_RATE, (UINT32)fps, 1);
@@ -91,10 +97,12 @@ struct SinkWriter
         hr = writer->BeginWriting();
         if (FAILED(hr)) return false;
 
+        // Media Foundation 时间基为 100 纳秒，据此换算单帧持续时长
         frameDuration = 10'000'000LL / fps;
         return true;
     }
 
+    // 将单帧 BGRA 像素数据封装为 IMFSample 并送入编码器
     bool Write(const BYTE *bgra, int w, int h, LONGLONG timeNs)
     {
         const DWORD bufSize = (DWORD)(w * h * 4);
@@ -109,9 +117,8 @@ struct SinkWriter
             buffer->Release();
             return false;
         }
-        // MFVideoFormat_RGB32 约定 bottom-up（与 DIB 一致）：
-        // 我们抓到的数据是 top-down，必须逐行倒序写入，否则视频上下颠倒
         const int rowBytes = w * 4;
+        // 将顶行在前的 BGRA 像素按行垂直翻转以匹配 RGB32 自底向上布局
         for (int y = 0; y < h; ++y)
             std::memcpy(dst + (size_t)(h - 1 - y) * rowBytes,
                         bgra + (size_t)y * rowBytes, rowBytes);
@@ -136,6 +143,7 @@ struct SinkWriter
         return ok;
     }
 
+    // 提交媒体容器尾信息并释放 IMFSinkWriter 接口引用
     void Close()
     {
         if (writer)
@@ -147,21 +155,20 @@ struct SinkWriter
     }
 };
 
-// ---------------------------------------------------------------------------
-// 抓帧线程
-// ---------------------------------------------------------------------------
-
+// ----------------------------------------------------------------------------
+// 桌面采集与录屏主循环
+// ----------------------------------------------------------------------------
+// 在独立线程中通过 DXGI Desktop Duplication 采集桌面并编码输出
 void RecordLoop(HWND hwnd, std::wstring path, int fps, int bitrateKbps,
                 int rx, int ry, int rw, int rh)
 {
-    // 录制线程必须是 MTA（Media Foundation / DXGI）
+    // 录屏工作线程需以 MTA 模式初始化 COM 以驱动 Media Foundation
     const HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
     g_Frames = 0;
     g_Dropped = 0;
     g_Seconds = 0.0;
 
-    // 目标区域（客户区，屏幕坐标）
     RECT rc{};
     GetClientRect(hwnd, &rc);
     POINT tl{ 0, 0 };
@@ -172,7 +179,7 @@ void RecordLoop(HWND hwnd, std::wstring path, int fps, int bitrateKbps,
     int regionW = rc.right - rc.left;
     int regionH = rc.bottom - rc.top;
 
-    // 有选区时只录那块（屏幕坐标）
+    // 仅当传入正数裁剪宽高时使用指定屏幕坐标，否则回退为 hwnd 客户区
     if (rw > 0 && rh > 0)
     {
         regionX = rx;
@@ -188,16 +195,15 @@ void RecordLoop(HWND hwnd, std::wstring path, int fps, int bitrateKbps,
 
     if (regionW <= 0 || regionH <= 0)
     {
-        SetError("窗口尺寸无效");
+        SetError("Invalid window size");
         g_Active = false;
         return;
     }
 
-    // 偶数尺寸：H.264 的 NV12 要求
+    // H.264 编码器要求视频宽高为偶数，按位清除最低位对齐
     regionW &= ~1;
     regionH &= ~1;
 
-    // ---- D3D11 ----
     ID3D11Device        *device = nullptr;
     ID3D11DeviceContext *context = nullptr;
     D3D_FEATURE_LEVEL    level{};
@@ -206,45 +212,45 @@ void RecordLoop(HWND hwnd, std::wstring path, int fps, int bitrateKbps,
                                  D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
                                  D3D11_SDK_VERSION, &device, &level, &context)))
     {
-        SetError("D3D11 设备创建失败");
+        SetError("Failed to create D3D11 device");
         g_Active = false;
         return;
     }
 
-    // ---- Desktop Duplication ----
     IDXGIDevice *dxgiDevice = nullptr;
-    device->QueryInterface(__uuidof(IDXGIDevice), (void **)&dxgiDevice);
+    HRESULT hr = device->QueryInterface(__uuidof(IDXGIDevice), (void **)&dxgiDevice);
 
     IDXGIAdapter *adapter = nullptr;
-    dxgiDevice->GetAdapter(&adapter);
+    if (SUCCEEDED(hr) && dxgiDevice)
+        hr = dxgiDevice->GetAdapter(&adapter);
 
     IDXGIOutput *output = nullptr;
-    HRESULT hr = adapter->EnumOutputs(0, &output);
+    if (SUCCEEDED(hr) && adapter)
+        hr = adapter->EnumOutputs(0, &output);
 
     IDXGIOutput1 *output1 = nullptr;
-    if (SUCCEEDED(hr))
+    if (SUCCEEDED(hr) && output)
         hr = output->QueryInterface(__uuidof(IDXGIOutput1), (void **)&output1);
 
     IDXGIOutputDuplication *dupl = nullptr;
-    if (SUCCEEDED(hr))
+    if (SUCCEEDED(hr) && output1)
         hr = output1->DuplicateOutput(device, &dupl);
 
-    if (FAILED(hr))
+    if (FAILED(hr) || !dupl)
     {
         SetError(hr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
-                     ? "桌面复制被占用（另一个录屏正在运行）"
-                     : "桌面复制初始化失败");
-        if (output1) output1->Release();
-        if (output)  output->Release();
-        if (adapter) adapter->Release();
-        dxgiDevice->Release();
+                     ? "Desktop Duplication busy (another recorder is running)"
+                     : "Desktop Duplication initialization failed");
+        if (output1)    output1->Release();
+        if (output)     output->Release();
+        if (adapter)    adapter->Release();
+        if (dxgiDevice) dxgiDevice->Release();
         context->Release();
         device->Release();
         g_Active = false;
         return;
     }
 
-    // ---- 裁剪目标纹理 ----
     D3D11_TEXTURE2D_DESC td{};
     td.Width            = (UINT)regionW;
     td.Height           = (UINT)regionH;
@@ -258,7 +264,7 @@ void RecordLoop(HWND hwnd, std::wstring path, int fps, int bitrateKbps,
     ID3D11Texture2D *staging = nullptr;
     if (FAILED(device->CreateTexture2D(&td, nullptr, &staging)))
     {
-        SetError("暂存纹理创建失败");
+        SetError("Failed to create staging texture");
         dupl->Release();
         output1->Release();
         output->Release();
@@ -270,11 +276,10 @@ void RecordLoop(HWND hwnd, std::wstring path, int fps, int bitrateKbps,
         return;
     }
 
-    // ---- 编码器 ----
     SinkWriter sink;
     if (!sink.Open(path, regionW, regionH, fps, bitrateKbps))
     {
-        SetError("编码器初始化失败（H.264 不可用）");
+        SetError("Encoder initialization failed (H.264 unavailable)");
         staging->Release();
         dupl->Release();
         output1->Release();
@@ -298,32 +303,31 @@ void RecordLoop(HWND hwnd, std::wstring path, int fps, int bitrateKbps,
 
     while (g_Active)
     {
-        // 节奏控制
+        // 按固定帧间隔绝对时间点节流，避免循环耗时累积导致帧率漂移
         std::this_thread::sleep_until(nextFrame);
         nextFrame += frameInterval;
 
-        // 取一帧桌面
         DXGI_OUTDUPL_FRAME_INFO info{};
         IDXGIResource *resource = nullptr;
         hr = dupl->AcquireNextFrame(0, &info, &resource);
 
         if (hr == DXGI_ERROR_WAIT_TIMEOUT)
-            continue;   // 屏幕没变化，正常
+            continue;
 
         if (FAILED(hr))
         {
             if (hr == DXGI_ERROR_ACCESS_LOST)
             {
-                SetError("桌面复制丢失（显示模式变化）");
+                SetError("Desktop Duplication lost (display mode changed)");
                 break;
             }
             ++g_Dropped;
             continue;
         }
 
+        // LastPresentTime 为 0 表示无新画面提交，需释放帧锁后跳过编码
         if (!info.LastPresentTime.QuadPart)
         {
-            // 只是光标移动，没有新画面
             dupl->ReleaseFrame();
             if (resource) resource->Release();
             continue;
@@ -337,7 +341,6 @@ void RecordLoop(HWND hwnd, std::wstring path, int fps, int bitrateKbps,
             D3D11_TEXTURE2D_DESC dd{};
             desktop->GetDesc(&dd);
 
-            // 桌面上属于该窗口的那块
             D3D11_BOX box{};
             box.left   = (UINT)regionX;
             box.top    = (UINT)regionY;
@@ -346,7 +349,7 @@ void RecordLoop(HWND hwnd, std::wstring path, int fps, int bitrateKbps,
             box.front  = 0;
             box.back   = 1;
 
-            // 越界时跳过（窗口部分在屏幕外）
+            // 校验裁剪区域未越界桌面纹理尺寸，防止 CopySubresourceRegion 触发设备异常
             if (box.right <= dd.Width && box.bottom <= dd.Height)
             {
                 context->CopySubresourceRegion(staging, 0, 0, 0, 0, desktop, 0, &box);
@@ -361,6 +364,7 @@ void RecordLoop(HWND hwnd, std::wstring path, int fps, int bitrateKbps,
                     context->Unmap(staging, 0);
 
                     QueryPerformanceCounter(&now);
+                    // 基于 QPC 高精度时钟计算相对首帧的 100 纳秒时间戳
                     const LONGLONG ts = (now.QuadPart - t0.QuadPart) * 10'000'000LL / freq.QuadPart;
 
                     if (!sink.Write(pixels.data(), regionW, regionH, ts))
@@ -379,10 +383,12 @@ void RecordLoop(HWND hwnd, std::wstring path, int fps, int bitrateKbps,
             desktop->Release();
         }
 
+        // 必须在下一次 AcquireNextFrame 前配对释放当前采集帧与资源引用
         dupl->ReleaseFrame();
         if (resource) resource->Release();
     }
 
+    // 先提交并关闭编码器，再按依赖逆序释放 D3D11 与 DXGI COM 资源
     sink.Close();
 
     staging->Release();
@@ -397,13 +403,16 @@ void RecordLoop(HWND hwnd, std::wstring path, int fps, int bitrateKbps,
     g_Active = false;
 }
 
-} // namespace
+}
 
-// ---------------------------------------------------------------------------
-
+// ----------------------------------------------------------------------------
+// 外部控制接口实现
+// ----------------------------------------------------------------------------
+// 原子抢占录屏状态、校验参数默认值并启动后台采集线程
 bool RecordStart(HWND hwnd, const wchar_t *path, int fps, int bitrateKbps,
                  int rx, int ry, int rw, int rh)
 {
+    // 通过原子 exchange 保证并发调用时仅允许启动一个录屏会话
     if (g_Active.exchange(true))
         return false;
 
@@ -415,6 +424,7 @@ bool RecordStart(HWND hwnd, const wchar_t *path, int fps, int bitrateKbps,
         g_LastError.clear();
     }
 
+    // 若上一轮线程自然退出但尚未 join，启动新线程前先回收其句柄
     if (g_Thread.joinable())
         g_Thread.join();
 
@@ -422,11 +432,10 @@ bool RecordStart(HWND hwnd, const wchar_t *path, int fps, int bitrateKbps,
     return true;
 }
 
+// 置位停止标志并等待后台录屏线程完全结束
 void RecordStop()
 {
-    if (!g_Active.exchange(false))
-        return;
-
+    g_Active.store(false);
     if (g_Thread.joinable())
         g_Thread.join();
 }
@@ -436,6 +445,7 @@ bool RecordIsActive()
     return g_Active.load();
 }
 
+// 读取当前已写入帧数、丢帧数与录制秒数统计
 void RecordStats(int &outFrames, int &outDropped, double &outSeconds)
 {
     outFrames  = g_Frames.load();

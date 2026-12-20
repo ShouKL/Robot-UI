@@ -1,17 +1,15 @@
+// ============================================================================
+// File   : Robot-UI/src/model/ProtocolStream.h
+// Module : Model / Protocol
+// Brief  : 声明 FrameStreamStats 统计结构与 FrameStream 流定界类接口
+// Details:
+//   - 定义 FrameStreamStats 记录输入字节数、成功帧数、拒绝次数及丢弃字节数
+//   - 声明 FrameStream 提供 Push、Peek、Accept、Reject、DropRemainder 与 Reset 接口
+//   - 内部以 Spec 存储候选帧模板锚点及偏移，并维护扫描游标与候选帧状态字段
+// ============================================================================
 #pragma once
-// ==========================================================================
-// ProtocolStream.h — 协议侧的流式切帧器
-// --------------------------------------------------------------------------
-// 传输层只负责送字节；这里按 .protocol 的帧定义把字节流切成帧：
-//   · 锚点 = 帧内第一段连续的 source: fixed 字段（不是特判 header/tail）
-//   · 帧长 = Model::FrameSize（所有字段定宽，静态）
-//   · 对错 = Model::Decode（CRC / 固定字段 / 长度），这里不算 CRC
-// 支持：
-//   · 跨 read 保留未消费字节（TCP / USB 串口）
-//   · packetized：一包一块，包尾半帧丢弃（UDP）
-//   · 坏锚点/坏帧跳 1 字节重扫，不整块丢
-// ==========================================================================
-#include "Protocol.h"
+
+#include "model/ProtocolModel.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -20,44 +18,56 @@
 
 namespace proto
 {
+    // ----------------------------------------------------------------------------
+    // 流式拆帧统计与状态
+    // ----------------------------------------------------------------------------
+    // 记录字节流接收、成功组帧、拒绝校验及丢弃字节的累计统计
     struct FrameStreamStats
     {
-        uint64_t bytesIn = 0;      // Push 进来的总字节
-        uint64_t frames = 0;       // Accept 的帧数
-        uint64_t rejects = 0;      // 假锚点/坏帧次数
-        uint64_t droppedBytes = 0; // 重同步时丢弃的字节
+        uint64_t bytesIn = 0;
+        uint64_t frames = 0;
+        uint64_t rejects = 0;
+        uint64_t droppedBytes = 0;
     };
 
+    // ----------------------------------------------------------------------------
+    // 基于锚点的流式拆帧器
+    // ----------------------------------------------------------------------------
+    // 在连续字节流或分包数据中按固定字段锚点定位并切分候选协议帧
     class FrameStream
     {
     public:
-        // frames 一般传 rx 帧列表；packetized=true 用于 UDP（包边界即丢弃点）
+        // 根据启用帧列表预提取固定锚点并构造流式拆帧器，packetized 指示是否为分包传输
         FrameStream(const Model& model, const std::vector<Frame>& frames, bool packetized);
 
         bool Valid() const { return m_Error.empty() && !m_Specs.empty(); }
         const std::string& Error() const { return m_Error; }
 
-        // 追加字节（传输层读到多少就喂多少）
+        // 将新到达的原始字节追加到内部缓冲区并在超限时触发溢出裁剪
         void Push(const uint8_t* data, size_t size);
 
-        // 找一个候选帧；返回 false 表示“还没凑够一帧/当前没有锚点”
-        // 成功时 bytes 指向内部缓冲，调用方必须先 Decode，再 Accept/Reject。
+        // 扫描缓冲区查找最早匹配的候选帧，返回帧定义及只读字节切片
         bool Peek(Frame& frame, const uint8_t*& bytes, size_t& length);
 
-        // Decode 成功：消费当前候选帧及其前面的垃圾字节
+        // 确认当前候选帧有效，将其连同前置垃圾字节从缓冲区移除
         void Accept();
-        // Decode 失败：跳过锚点 1 字节，继续找
+        // 拒绝当前候选帧并推进扫描游标以尝试后续或同位置其他帧规格
         void Reject();
 
-        // packetized 模式：一次数据报处理完后丢弃包尾残余
+        // 在分包模式下清空本包剩余未消费字节并计入丢弃统计
         void DropRemainder();
 
-        // 连接/断开时清空缓冲（统计保留）
+        // 清空内部接收缓冲区并重置扫描游标与候选帧状态
         void Reset();
 
         const FrameStreamStats& Stats() const { return m_Stats; }
 
     private:
+
+        // ----------------------------------------------------------------------------
+        // 内部锚点规格与缓冲区状态
+        // ----------------------------------------------------------------------------
+        // 缓存单个启用帧的连续固定字节锚点、偏移及期望总帧长
         struct Spec
         {
             Frame                frame;
@@ -66,13 +76,16 @@ namespace proto
             size_t               total = 0;
         };
 
+        // 未找到锚点时仅保留末尾可能跨包截断的字节并丢弃其余旧数据
         void TrimWithoutAnchor();
+        // 缓冲区超出上限时丢弃前半段旧数据以防止内存无限增长
         void TrimOverflow();
 
         const Model*        m_Model = nullptr;
         std::vector<Spec>   m_Specs;
         std::vector<uint8_t> m_Buf;
         size_t              m_ScanPos = 0;
+        size_t              m_ScanSpecStart = 0;
         size_t              m_MaxAnchor = 0;
         bool                m_Packetized = false;
         std::string         m_Error;
@@ -84,4 +97,4 @@ namespace proto
         size_t m_CandStart = 0;
         size_t m_CandLen = 0;
     };
-} // namespace proto
+}

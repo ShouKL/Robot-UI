@@ -1,4 +1,4 @@
-# Generates the branded WizardImageFile / WizardSmallImageFile for Robot-UI.
+﻿# Generates the branded WizardImageFile / WizardSmallImageFile for Robot-UI.
 # Run from the repository root:
 #   pwsh -NoProfile -File installer\make-assets.ps1
 $ErrorActionPreference = 'Stop'
@@ -82,13 +82,15 @@ Draw-Centered $g 'ROBOT-UI' $titleFont $white 344 $w
 Draw-Centered $g 'ROBOT CONTROL & SIMULATION PLATFORM' $captionFont $muted 401 $w
 Draw-Centered $g '机器人 · 配置 / 控制 / 仿真' $cnFont $soft 451 $w
 
-# Version pill.
+# Version pill (reads ROBOTUI_VERSION from Version.h).
+$verHeader = Get-Content (Join-Path $root 'Robot-UI\src\core\Version.h') -Raw
+$appVer = if ($verHeader -match '#define\s+ROBOTUI_VERSION\s+"([^"]+)"') { $Matches[1] } else { '3.0.1' }
 $pill = New-RoundedRect 155 525 100 42 21
 $pillFill = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(225, 24, 117, 149))
 $g.FillPath($pillFill, $pill)
 $pillEdge = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(160, 103, 218, 235), 1.5)
 $g.DrawPath($pillEdge, $pill)
-Draw-Centered $g '3.0.0' $versionFont $white 537 $w
+Draw-Centered $g $appVer $versionFont $white 537 $w
 
 # Feature line at the bottom.
 $linePen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(70, 132, 183, 207), 1)

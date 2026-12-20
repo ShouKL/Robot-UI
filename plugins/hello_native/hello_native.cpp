@@ -1,15 +1,20 @@
 // ============================================================================
-// hello_native.cpp — Robot-UI 原生插件示例（.ruiplug）
-// ----------------------------------------------------------------------------
-// 演示三件事：注册菜单、注册 ImGui 窗口、读取宿主状态。
+// File   : plugins/hello_native/hello_native.cpp
+// Module : Plugin / Demo
+// Brief  : 演示原生插件开发最小示例，注册 ImGui 窗口并展示宿主版本与状态快照
+// Details:
+//   - 定义 DrawHelloWindow，读取 RuiHostApi 版本号并调用 rui::Snapshot 显示链路状态及前 12 项数值
+//   - 在 RUI_PLUGIN_SETUP 中通过 window_add 注册 Hello Native 窗口，声明 ImGui 支持与安全卸载标志
 // ============================================================================
-
 #include <imgui.h>
 
 #include "rui_plugin.h"
 
-// ---- 窗口 ----
-static void DrawHelloWindow(void* /*user*/, int* /*open*/)
+// ----------------------------------------------------------------------------
+// 示例窗口渲染
+// ----------------------------------------------------------------------------
+// 绘制原生示例窗口，展示宿主版本、连接状态及前 12 条快照值
+static void DrawHelloWindow(void*  , int*  )
 {
     const RuiHostApi* api = rui::Host();
     if (!api)
@@ -19,6 +24,7 @@ static void DrawHelloWindow(void* /*user*/, int* /*open*/)
     ImGui::Separator();
 
     static RuiStateSnapshot snapshot{};
+    // 获取快照前必须设置 struct_size 以便宿主校验 ABI 结构体大小
     snapshot.struct_size = static_cast<uint32_t>(sizeof(RuiStateSnapshot));
     const int count = rui::Snapshot(&snapshot);
 
@@ -34,8 +40,10 @@ static void DrawHelloWindow(void* /*user*/, int* /*open*/)
         RUI_LOG_INFO("snapshot entries: %d", count);
 }
 
-
-// ---- 生命周期 ----
+// ----------------------------------------------------------------------------
+// 插件生命周期与符号导出
+// ----------------------------------------------------------------------------
+// 插件初始化入口，校验宿主 API 后注册示例窗口并输出日志
 RUI_PLUGIN_SETUP("Hello Native",
                  "Robot-UI",
                  "Native plugin demo: menu + window + state readout",
@@ -55,5 +63,4 @@ RUI_PLUGIN_SETUP("Hello Native",
 
 RUI_PLUGIN_IMGUI_SUPPORT()
 
-// 声明可安全卸载：宿主停用时会真正 FreeLibrary 并归还内存
 RUI_PLUGIN_DECLARE_FLAGS(RUI_PLUGIN_FLAG_SAFE_UNLOAD)

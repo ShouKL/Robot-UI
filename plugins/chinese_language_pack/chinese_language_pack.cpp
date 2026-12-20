@@ -1,25 +1,33 @@
 // ============================================================================
-// chinese_language_pack.cpp — 简体中文语言包
-// ----------------------------------------------------------------------------
-// 通过 HostApi::set_translator 注册翻译函数，宿主所有 TR() 包裹的文案
-// 都会走这里。未命中的条目返回 nullptr，宿主自动回退英文原文。
+// File   : plugins/chinese_language_pack/chinese_language_pack.cpp
+// Module : Plugin / Localization
+// Brief  : 提供简体中文界面翻译词典插件，向宿主注册英文到中文的文本映射回调
+// Details:
+//   - 定义 Entry 结构与 kDictionary 词典表，涵盖文件菜单、视频图、机器人状态与插件管理等界面词条
+//   - 实现 Translate 查找函数，对输入英文字符串执行精确匹配并返回对应中文译文
+//   - 在 RUI_PLUGIN_SETUP 中通过 set_translator 注册翻译回调，并声明 RUI_PLUGIN_FLAG_SAFE_UNLOAD
 // ============================================================================
-
 #include "rui_plugin.h"
 
 #include <cstring>
 
+// ----------------------------------------------------------------------------
+// 词典类型与映射表定义
+// ----------------------------------------------------------------------------
 namespace {
 
+// 保存单条静态英文原文与对应中文译文指针的词典条目
 struct Entry
 {
     const char *en;
     const char *zh;
 };
 
-// 键必须与宿主源码里 TR("...") 的字面量逐字符一致
+// ----------------------------------------------------------------------------
+// 静态中英文翻译词典表
+// ----------------------------------------------------------------------------
+// 存储界面菜单、插件管理、协议帧及视频图等模块的静态中英文映射
 const Entry kDictionary[] = {
-    // ---- 菜单栏 ----
     {"File",                "文件"},
     {"New",                 "新建"},
     {"New Workspace",       "新建工作区"},
@@ -124,13 +132,11 @@ const Entry kDictionary[] = {
     {"Plugins",             "插件"},
     {"Windows",             "窗口"},
     {"Tool",                "工具"},
-    {"Thrust Curve Editor", "推力曲线编辑器"},
     {"Option",              "选项"},
     {"Screenshot",          "截图"},
     {"Help",                "帮助"},
     {"About",               "关于"},
 
-    // ---- 插件管理面板 ----
     {"Reload All",                        "重新加载"},
     {"Filter plugins...",                 "筛选插件..."},
     {"  No plugins found",                "  未找到插件"},
@@ -150,7 +156,6 @@ const Entry kDictionary[] = {
     {"Plugin failed to initialize; cannot be enabled.",
      "插件初始化失败，无法启用。"},
 
-    // ---- 面板与通用动作（术语统一） ----
     {"Active Items:",                             "活动条目："},
     {"Actuator",                                  "执行器"},
     {"Add Field",                                 "添加字段"},
@@ -261,7 +266,6 @@ const Entry kDictionary[] = {
     {"Transport",                                 "传输"},
     {"True",                                      "是"},
     {"Wiki: ",                                    "文档："},
-    // ---- 扩展面板（VS Code 风格） ----
     {"Extension",                   "扩展"},
     {"Version",                     "版本"},
     {"Size",                        "大小"},
@@ -278,7 +282,6 @@ const Entry kDictionary[] = {
     {"Drop .ruiplug files into the plugins folder.", "把 .ruiplug 文件放进 plugins 目录。"},
     {"No extensions installed.",    "未安装扩展。"},    {"Capture",                    "截图"},
 
-    // ---- 标题栏 / 工具条图标（悬停提示） ----
     {"Go Back",                     "后退"},
     {"Go Forward",                  "前进"},
     {"Save (Ctrl+S)",               "保存 (Ctrl+S)"},
@@ -291,22 +294,17 @@ const Entry kDictionary[] = {
     {"Open a file to use redo",     "打开一个文件后可使用重做"},
     {"Nothing to redo",             "没有可重做的操作"},
 
-    // ---- 机器人配置集合（一套 = robot + gamepad + graph） ----
     {"Configs",                     "配置"},
     {"Config",                      "配置"},
     {"Robot",                       "机器人"},
     {"Gamepad",                     "手柄"},
     {"Graph",                       "图"},
-    {"Activate",                    "激活"},
     {"One config = robot + gamepad + graph (by name)", "一套配置 = 机器人 + 手柄 + 图（按名字引用）"},
 
-    // ---- 协议编辑器 ----
     {"Loaded %d frames",        "已加载 %d 帧"},
     {"Load failed",             "加载失败"},
     {"Edit recorded (undo available)", "已记录编辑（可撤销）"},
-    {"Nothing to undo",         "没有可撤销的操作"},
     {"Undone",                  "已撤销"},
-    {"Nothing to redo",         "没有可重做的操作"},
     {"Redone",                  "已重做"},
     {"Field moved",             "已移动字段"},
     {"Field deleted",           "已删除字段"},
@@ -317,7 +315,6 @@ const Entry kDictionary[] = {
     {"Save failed",             "保存失败"},
     {"(not open)",              "(未打开)"},
     {"Insert Snippet",          "插入片段"},
-    {"Add Field",               "添加字段"},
     {"Insert Before",           "在前面插入"},
     {"Delete Field",            "删除字段"},
     {"Add TX Frame",            "添加发送帧"},
@@ -345,12 +342,8 @@ const Entry kDictionary[] = {
     {"+ RX Frame",              "+ 接收帧"},
     {"TX:",                     "发送："},
     {"RX:",                     "接收："},
-    {"Rename",                  "重命名"},
-    {"Delete Frame",            "删除帧"},
     {"No frames yet. Click \"+ TX Frame\" or \"+ RX Frame\".", "还没有帧：点「+ 发送帧」或「+ 接收帧」"},
     {"Editing",                 "正在编辑"},
-    {"Big Endian",              "大端"},
-    {"Little Endian",           "小端"},
     {"None",                    "无"},
     {"Checksum",                "校验"},
     {"Range",                   "范围"},
@@ -359,18 +352,16 @@ const Entry kDictionary[] = {
     {"Type",                    "类型"},
     {"Unit",                    "单位"},
     {"Offset",                  "偏移"},
-    {"Size",                    "大小"},
     {"Visible",                 "可见"},
     {"Fixed",                   "固定"},
     {"Fixed Value",             "固定值"},
     {"Current Frame",           "当前帧"},
-    {"Frame Format",            "帧格式"},
     {"Structure:",              "结构："},
     {"Frame size:",             "整帧大小："},
     {"Field Layout:",           "字段布局："},
     {"Header",                  "帧头"},
     {"Tail",                    "帧尾"},
-    {"Checksum range: payload", "校验范围：payload"},
+    {"Checksum range: payload", "校验范围：负载"},
     {"Checksum range:",         "校验范围："},
     {"Endianness:",             "字节序："},
     {"Refresh Snippets",        "刷新片段库"},
@@ -382,7 +373,6 @@ const Entry kDictionary[] = {
     {"{i} To",                  "{i} 到"},
     {"(%d rows, insert at %d)", "（%d 行，插入位置 %d）"},
     {"Insert",                  "插入"},
-    {"Cancel",                  "取消"},
     {"Snippet inserted",        "片段已插入"},
     {"Protocol (Field-level)",  "协议（字段级）"},
     {"%s %s   %d rows   %d bytes", "%s %s   %d 行   %d 字节"},
@@ -392,7 +382,6 @@ const Entry kDictionary[] = {
     {"File changed on disk, reloaded", "磁盘文件已变化，已重新加载"},
     {"File changed on disk (your edits kept)", "磁盘文件已被外部修改（未覆盖你的改动）"},
 
-    // ---- 侧栏 / 文件操作 ----
     {"%d links connected",      "已连接 %d 条链路"},
     {"New Logic Graph",         "新建逻辑图"},
     {"New Protocol",            "新建协议"},
@@ -408,7 +397,6 @@ const Entry kDictionary[] = {
     {"Delete \"%s\"?",          "确定删除“%s”？"},
     {"The file will be moved to the Recycle Bin and removed from the project.", "文件会移入回收站，并从当前工程移除。"},
 
-    // ---- 启动 / 环境 ----
     {"Initializing UI",        "初始化界面"},
     {"Initializing Renderer",  "初始化渲染"},
     {"Loading Plugins",        "加载插件"},
@@ -421,13 +409,9 @@ const Entry kDictionary[] = {
     {"Environment check found blocking issues. See logs/APP.log.\n\nCheck Vulkan / GStreamer / project files and restart.", "环境检测发现阻断问题，详见日志（logs/APP.log）。\n\n请检查 Vulkan / GStreamer / 工程文件后重新启动。"},
     {"(unavailable)",          "(不可用)"},
 
-    // ---- 快捷键动作 ----
     {"Run / Connect",          "运行 / 连接"},
     {"Cancel Connect",         "取消连接"},
-    {"Extensions",             "扩展"},
     {"Window Panel",           "窗口面板"},
-    {"Terminal",               "终端"},
-    {"Monitor Wall",           "监视墙"},
     {"View / Layout",          "视图 / 布局"},
     {"Maximize / Restore",     "最大化 / 还原"},
     {"Reset Layout",           "重置布局"},
@@ -437,30 +421,24 @@ const Entry kDictionary[] = {
     {"%d change(s) pending apply", "%d 个变更待应用"},
     {"Apply Pending Changes",  "应用待处理变更"},
     {"Run / Stop Flow",        "运行 / 停止流程"},
-    {"Connect All",            "全部连接"},
     {"Emergency Stop",         "急停"},
     {"Save Current File",      "保存当前文件"},
     {"Document",               "文档"},
     {"Windows / Panels",       "窗口 / 面板"},
-    {"File changed on disk, reloaded", "磁盘文件已变化，已重新加载"},
-    {"File changed on disk (your edits kept)", "磁盘文件已被外部修改（未覆盖你的改动）"},
 
-    // ---- 视频图 ----
     {"Copy",                   "复制"},
     {"Structure",              "结构"},
     {"Only business nodes: source / compositor / preview / record. Branches, buffers and converters are inserted by the runtime.", "只保留业务节点：输入源 / 合成 / 预览 / 录像。分叉、缓冲、转换由运行时自动插入。"},
     {"Input Source",           "输入源"},
     {"No .stream in this folder", "同目录没有 .stream"},
     {"Compositor",             "合成"},
-    {"Compositor added",       "已添加 compositor"},
+    {"Compositor added",       "已添加合成器"},
     {"Connections: source -> compositor/output; compositor -> output.", "连线：输入源 -> 合成/输出；合成 -> 输出。"},
     {"Node %d",                "节点 %d"},
-    {"Delete Node",            "删除节点"},
-    {"Delete Link",            "删除连线"},
-    {"Add Preview",            "添加 preview"},
-    {"Add Record",             "添加 record"},
-    {"Add Stream",             "添加 stream"},
-    {"Add Compositor",         "添加 compositor"},
+    {"Add Preview",            "添加预览"},
+    {"Add Record",             "添加录制"},
+    {"Add Stream",             "添加视频流"},
+    {"Add Compositor",         "添加合成器"},
     {"Fit to Canvas",          "适应画布"},
     {"Select a node to inspect properties", "选中一个节点查看属性"},
     {"Node #%d",               "节点 #%d"},
@@ -469,7 +447,6 @@ const Entry kDictionary[] = {
     {"Expanded Pipeline (read-only)", "展开管线（只读）"},
     {"Preview %s",             "预览 %s"},
 
-    // ---- 运行时 ----
     {"No project open (or active link incomplete)", "没有打开工程（或活动链路不完整）"},
     {"Workspace",               "工作区"},
     {"  Graph:    %s",          "  图:       %s"},
@@ -481,25 +458,20 @@ const Entry kDictionary[] = {
     {"· %d frames",             "· %d 帧"},
     {"%s: (no RX frames)",      "%s: (无接收帧)"},
 
-    // ---- 输入 / 手柄 ----
     {"%s (unbound)",            "%s（未绑定）"},
     {"Keyboard",                "键盘"},
     {"Keyboard (system-wide, multiple devices cannot be distinguished)", "键盘（系统共用，无法区分多把）"},
     {"No gamepad detected",     "没有检测到手柄"},
     {"%s:%d  Connected (%s)",   "%s:%d  已连接（%s）"},
-    {"%s:%d  Not connected -> select the actual device in Source above", "%s:%d  未连接 → 请在上方 Source 里选择实际设备"},
+    {"%s:%d  Not connected -> select the actual device in Source above", "%s:%d  未连接 -> 请在上方「来源」里选择实际设备"},
     {"Fields are fixed by input type (Xbox / keyboard). Add and remap fields only for custom types.", "字段由输入类型固定（Xbox / 键盘各一套），无需增删；自定义类型才需要建字段并重映射。"},
     {"Failed to load keyboard map: keyboardmap.png", "键盘图加载失败: keyboardmap.png"},
 
-    // ---- 组件 / 监视墙 ----
     {"This panel edits the legacy robot model (.rrobot). Use Protocol (Field-level) to edit frame fields in the new workflow.", "此面板编辑的是旧机器人模型（.rrobot）。新工作流请用「协议（字段级）」直接编辑帧字段。"},
     {"Open Protocol (Field-level)", "打开协议（字段级）"},
     {"%d channels",             "%d 路"},
     {"Exit Fullscreen",         "退出全屏"},
-    {"Connect",                 "连接"},
-    {"Disconnect",              "断开"},
 
-    // ---- 文件面板状态 ----
     {"File name updated",       "文件名已更新"},
     {"Cannot open workspace file", "打不开工作区文件"},
     {"Parse failed: ",          "解析失败: "},
@@ -515,7 +487,6 @@ const Entry kDictionary[] = {
     {"Connection failed: ",     "连线失败: "},
     {"Save failed: ",           "保存失败: "},
 
-    // ---- 其余宿主文案 ----
     {"(empty)",                 "（空）"},
     {"Auto save after edit",    "编辑后自动保存"},
     {"Connecting",              "连接中"},
@@ -540,7 +511,6 @@ const Entry kDictionary[] = {
     {"When off, use File > Save (Ctrl+S)", "关闭时用 文件 > 保存（Ctrl+S）"},
     {"YAML",                    "YAML"},
 
-    // ---- 节点图 ----
     {"Math",                  "数学"},
     {"Shaping",               "信号塑形"},
     {"Logic",                 "逻辑"},
@@ -582,9 +552,7 @@ const Entry kDictionary[] = {
     {"Deadband Comparator",   "死区比较器"},
     {"Key Source",            "按键源"},
     {"RX Source",             "接收源"},
-    {"Const Value",           "常量"},
     {"Lookup Table",          "查表"},
-    {"Shortcut",              "快捷键"},
     {"Trigger Table",         "触发表"},
     {"Delete Variable",       "删除变量"},
     {"Fit to View",           "自适应画面"},
@@ -620,17 +588,161 @@ const Entry kDictionary[] = {
     {"Sin",                   "正弦"},
     {"Cos",                   "余弦"},
 
-    // ---- 数传图 / 驱动 / 遥测 ----
-    {"开始驱动",     "开始驱动"},
-    {"停止",         "停止"},
     {"驱动中:",      "驱动中："},
     {"遥测:",        "遥测："},
-    {"暂无数据",     "暂无数据"},
-    {"实时手柄值 → 节点求值 → 组帧发送", "实时手柄值 → 节点求值 → 组帧发送"},
+
+    {"  ·  Host Profile  ·  ",             "  ·  宿主配置  ·  "},
+    {"  ·  tick required",                 "  ·  需要定时步进"},
+    {"%dB  %dHz  %d fields",               "%d 字节  %d Hz  %d 字段"},
+    {"%s  (slot %d)",                      "%s（槽位 %d）"},
+    {"%s  ·  Host Profile",                "%s  ·  宿主配置"},
+    {"%s (not detected)",                  "%s（未检测到）"},
+    {"(No protocol - add one in .rbt)",    "（无协议，请在 .rbt 中添加）"},
+    {"(all fields fixed)",                 "（所有字段均为固定值）"},
+    {"(click to select)",                  "（点击选择）"},
+    {"(no fields)",                        "（无字段）"},
+    {"(no label)",                         "（无标签）"},
+    {"(no receive frames)",                "（无接收帧）"},
+    {"(no runtime fields)",                "（无运行时字段）"},
+    {"(no send frames)",                   "（无发送帧）"},
+    {"(not connected)",                    "（未连接）"},
+    {"(select telemetry)",                 "（选择遥测字段）"},
+    {"+ Slot",                             "+ 槽位"},
+    {"- Slot",                             "- 槽位"},
+    {"ANALOG ACTIONS",                     "模拟量动作"},
+    {"Add Analog Key",                     "添加模拟轴"},
+    {"Add Digital Key",                    "添加数字键"},
+    {"Baud rate",                          "波特率"},
+    {"Bindings",                           "绑定"},
+    {"Built:      %s %s",                  "构建时间：  %s %s"},
+    {"Click to open in browser",           "点击在浏览器中打开"},
+    {"Closing...",                         "正在关闭..."},
+    {"Codec",                              "编码"},
+    {"Compiler:   Clang %d.%d.%d",         "编译器：    Clang %d.%d.%d"},
+    {"Compiler:   GCC %d.%d.%d",           "编译器：    GCC %d.%d.%d"},
+    {"Compiler:   MSVC %d.%02d",           "编译器：    MSVC %d.%02d"},
+    {"Connected",                          "已连接"},
+    {"Connection failed",                  "连接失败"},
+    {"Custom",                             "自定义"},
+    {"DIGITAL ACTIONS",                    "数字量动作"},
+    {"Data bits",                          "数据位"},
+    {"Decimals",                           "小数位"},
+    {"Decoder",                            "解码器"},
+    {"Disabled",                           "已停用"},
+    {"Driver:     %d.%d.%d",               "驱动版本：  %d.%d.%d"},
+    {"Enum",                               "枚举"},
+    {"FULL FRAME",                         "完整帧"},
+    {"Failed",                             "失败"},
+    {"File changed on disk, reload failed","磁盘文件已变化，重新加载失败"},
+    {"Full frame:",                        "完整帧："},
+    {"GPU:        %s",                     "显卡：      %s"},
+    {"GRAPH VARIABLES",                    "图变量"},
+    {"Initial",                            "初始值"},
+    {"Input Type",                         "输入类型"},
+    {"Inputs",                             "输入"},
+    {"Last TX %s  ·  Last RX %s",          "最近发送 %s  ·  最近接收 %s"},
+    {"Latency",                            "延迟"},
+    {"Live Frame",                         "实时帧"},
+    {"Live:",                              "实时："},
+    {"Loaded protocol type: %s",           "已加载协议类型：%s"},
+    {"No streams configured in this project.", "当前工程未配置视频流。"},
+    {"Not loaded",                         "未加载"},
+    {"Not subscribed",                     "未订阅"},
+    {"Parity",                             "校验位"},
+    {"Pasted file type does not match the selected list", "粘贴的文件类型与当前列表不匹配"},
+    {"Pasted reference does not exist",    "粘贴的引用文件不存在"},
+    {"Project",                            "工程"},
+    {"Protocol type: ",                    "协议类型："},
+    {"Protocol type: raw",                 "协议类型：自定义帧 (raw)"},
+    {"Read-only while running. Stop to edit.", "运行中只读，停止后可编辑。"},
+    {"Read-only: running",                 "只读：运行中"},
+    {"Refresh",                            "刷新"},
+    {"Response (approx) %.1f ms  ·  Jitter %.1f ms", "响应（约）%.1f ms  ·  抖动 %.1f ms"},
+    {"Response (approx) --  ·  Jitter --", "响应（约）--  ·  抖动 --"},
+    {"Retry",                              "重试"},
+    {"Running (used by video graph)",      "运行中（视频图使用中）"},
+    {"Saving...",                          "保存中..."},
+    {"Simulating",                         "模拟中"},
+    {"Software",                           "软件解码"},
+    {"Start",                              "启动"},
+    {"Stop",                               "停止"},
+    {"Stop bits",                          "停止位"},
+    {"Stop the stream to edit element properties.", "停止视频流后可编辑元素属性。"},
+    {"Stop the stream to edit the source.","停止视频流后可编辑视频源。"},
+    {"Telemetry",                          "遥测"},
+    {"Template",                           "模板"},
+    {"This extension is a native .ruiplug module loaded by the host process. "
+     "It shares the host ImGui context and updates every frame.",
+     "该扩展是由宿主进程加载的原生 .ruiplug 模块，与宿主共享 ImGui 上下文并每帧更新。"},
+    {"Transmit",                           "发送"},
+    {"True / False",                       "真 / 假"},
+    {"URL",                                "地址"},
+    {"Undo state is not a valid protocol", "撤销快照不是有效的协议内容"},
+    {"Undo state is not valid YAML",       "撤销快照不是有效的 YAML"},
+    {"Variables",                          "变量"},
+    {"Version:    %s",                     "版本：      %s"},
+    {"Video graph is not running.",        "视频图未运行。"},
+    {"Video running",                      "视频运行中"},
+    {"Video runtime is not hosted",        "视频运行时未托管"},
+    {"Vulkan:     %d.%d.%d",               "Vulkan：    %d.%d.%d"},
+    {"WRITABLE",                           "可写字段"},
+    {"Waiting for data",                   "等待数据"},
+    {"Waiting for video graph frame...",   "等待视频图画面..."},
+    {"Writable write failed: ",            "写入可写字段失败："},
+    {"Write",                              "写入"},
+    {"[OneShot] ",                         "[单次] "},
+    {"[Toggle] ",                          "[切换] "},
+    {"\n(click a ShortcutTrigger node to assign)", "\n（点击「快捷键」节点以绑定）"},
+    {"autoscroll",                         "自动滚动"},
+    {"autowrap",                           "自动换行"},
+    {"clear",                              "清空"},
+    {"configured",                         "已配置"},
+    {"evals %lld  ·  skipped %lld%s",      "求值 %lld  ·  跳过 %lld%s"},
+    {"filter...",                          "筛选..."},
+    {"log level",                          "日志级别"},
+    {"name",                               "名称"},
+    {"no overrides",                       "无自定义属性"},
+    {"source not found",                   "未找到图传源"},
+
+    {"Unified desktop platform for robot configuration, control, simulation, and telemetry monitoring.",
+     "面向机器人的配置、控制、仿真与监控一体化桌面平台。"},
+    {"Overview",                           "功能概览"},
+    {"Project Workspace (.rbt): visual editors for .logic, .protocol, .input, .stream, and .video",
+     "工程工作区 (.rbt)：集成 .logic / .protocol / .input / .stream / .video 可视化编辑器"},
+    {"Runtime & Bus: Preview / Live modes, named Driver threads, and unified ChannelHub",
+     "运行与总线：Preview / Live 双模式、命名 Driver 线程与统一 ChannelHub 数据总线"},
+    {"Video Pipeline: GStreamer-backed decoding, video processing graph, and Monitor Wall",
+     "视频管线：基于 GStreamer 的硬/软解、可视化视频处理图与多画面监视墙"},
+    {"Native Extensions (.ruiplug): C-ABI plugins for MAVLink, Data Flow, SLAM/INS, Capture, Themes, and i18n",
+     "原生扩展 (.ruiplug)：C-ABI 插件生态（MAVLink、数据流监视、SLAM/INS、录屏、主题、多语言等）"},
+    {"Build & Runtime",                    "构建与运行环境"},
+    {"Debug",                              "调试"},
+    {"Release",                            "发布"},
+    {"Distribution",                       "分发"},
+    {"Unknown",                            "未知"},
+    {"Built",                              "构建时间"},
+    {"Compiler",                           "编译器"},
+    {"Standard",                           "语言与平台"},
+    {"Plugin ABI",                         "插件 ABI"},
+    {"%zu enabled / %zu installed",        "已启用 %zu / 已安装 %zu"},
+    {"Backend",                            "图形后端"},
+    {"GPU",                                "显卡"},
+    {"Vulkan API",                         "Vulkan 版本"},
+    {"Driver",                             "驱动版本"},
+    {"Repository",                         "代码仓库"},
+    {"Wiki",                               "技术文档"},
+    {"License",                            "开源协议"},
+    {"MIT License",                        "MIT 协议"},
+    {"unknown",                            "未知"},
+    {"waiting",                            "等待中"},
 };
 
 constexpr int kDictionarySize = (int)(sizeof(kDictionary) / sizeof(kDictionary[0]));
 
+// ----------------------------------------------------------------------------
+// 翻译查找实现
+// ----------------------------------------------------------------------------
+// 线性匹配英文源串并返回中文译文，空串或未命中返回空指针
 const char *Translate(const char *source)
 {
     if (!source || !source[0])
@@ -645,14 +757,19 @@ const char *Translate(const char *source)
     return nullptr;
 }
 
-} // namespace
+}
 
+// ----------------------------------------------------------------------------
+// 插件初始化与声明
+// ----------------------------------------------------------------------------
+// 声明插件元信息并在加载时向宿主注册 Translate 回调
 RUI_PLUGIN_SETUP("Chinese (Simplified) (简体中文) Language Pack",
                  "Robot-UI",
                  "简体中文界面语言包",
                  ROBOTUI_PLUGIN_HOST_VERSION)
 {
     const RuiHostApi *api = rui::Host();
+    // 宿主未提供有效的 RuiHostApi 或注册接口时记录错误并跳过注册
     if (!api || !api->set_translator)
     {
         RUI_LOG_ERROR("Host does not support translation (set_translator missing)");
@@ -663,5 +780,4 @@ RUI_PLUGIN_SETUP("Chinese (Simplified) (简体中文) Language Pack",
     RUI_LOG_INFO("Chinese language pack enabled (%d entries)", kDictionarySize);
 }
 
-// 声明可安全卸载：宿主停用时会真正 FreeLibrary 并归还内存
 RUI_PLUGIN_DECLARE_FLAGS(RUI_PLUGIN_FLAG_SAFE_UNLOAD)

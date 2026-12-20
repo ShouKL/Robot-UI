@@ -1,0 +1,7 @@
+stream:
+  name: Demo
+  url: rtsp://127.0.0.1:8554/main.264
+  transport: tcp
+  latency_ms: 100
+  retry: 2
+  decoder: auto

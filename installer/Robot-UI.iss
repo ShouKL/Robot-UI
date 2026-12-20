@@ -1,18 +1,23 @@
-; Robot-UI 3.0.0 Windows installer
+; Robot-UI Windows installer
 ; Build:
-;   "D:\Inno Setup 7\ISCC.exe" installer\Robot-UI.iss
-; Source payload:
-;   ..\..\Robot-UI-3.0.0-windows-x86_64\Robot-UI-3.0.0-windows-x86_64
+;   ISCC.exe installer\Robot-UI.iss
+;   (optional overrides: /DMyPayload="path\to\dist" /DMyOutputDir="path\to\out")
 
 #define MyAppName "Robot-UI"
-#define MyAppVersion "3.0.0"
+#define MyAppVersion "3.0.1"
 #define MyAppPublisher "Robot-UI"
 #define MyAppDir "bin\Dist-windows-x86_64\Robot-UI"
 #define MyAppExe "Robot-UI.exe"
 #define MySimDir "tools\rov_simulator"
 #define MySimExe "rov_simulator.exe"
-#define MyPayload "C:\Users\29164\Desktop\Robot-UI\Robot-UI-3.0.0-windows-x86_64\Robot-UI-3.0.0-windows-x86_64"
-#define MyArtDir "C:\Users\29164\Desktop\Robot-UI\Robot-UI-master\installer\assets"
+#define RepoRoot SourcePath + "\.."
+#ifndef MyPayload
+  #define MyPayload RepoRoot + "\..\Robot-UI-" + MyAppVersion + "-windows-x86_64\Robot-UI-" + MyAppVersion + "-windows-x86_64"
+#endif
+#ifndef MyOutputDir
+  #define MyOutputDir RepoRoot + "\.."
+#endif
+#define MyArtDir SourcePath + "\assets"
 
 [Setup]
 AppId={{BA57AEBD-8CBA-4824-8ABF-6F0A7CA7C6E9}
@@ -23,10 +28,10 @@ AppPublisher={#MyAppPublisher}
 AppComments=机器人配置、控制、仿真与监控一体化平台
 AppCopyright=Copyright (C) Robot-UI
 VersionInfoCompany={#MyAppPublisher}
-VersionInfoDescription={#MyAppName} 3.0.0 Windows 安装向导
+VersionInfoDescription={#MyAppName} {#MyAppVersion} Windows 安装向导
 VersionInfoProductName={#MyAppName}
-VersionInfoProductVersion=3.0.0.0
-VersionInfoVersion=3.0.0.0
+VersionInfoProductVersion={#MyAppVersion}.0
+VersionInfoVersion={#MyAppVersion}.0
 DefaultDirName={autopf}\Robot-UI
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
@@ -40,10 +45,10 @@ PrivilegesRequired=admin
 PrivilegesRequiredOverridesAllowed=commandline
 CloseApplications=yes
 RestartApplications=no
-LicenseFile=C:\Users\29164\Desktop\Robot-UI\Robot-UI-master\LICENSE.txt
-OutputDir=C:\Users\29164\Desktop\Robot-UI
-OutputBaseFilename=Robot-UI-3.0.0-Setup
-SetupIconFile=C:\Users\29164\Desktop\Robot-UI\Robot-UI-master\asset\picture\Kernel.ico
+LicenseFile={#RepoRoot}\LICENSE.txt
+OutputDir={#MyOutputDir}
+OutputBaseFilename=Robot-UI-{#MyAppVersion}-Setup
+SetupIconFile={#RepoRoot}\asset\picture\Kernel.ico
 WizardImageFile={#MyArtDir}\wizard-large.png
 WizardSmallImageFile={#MyArtDir}\wizard-small.png
 UninstallDisplayName={#MyAppName} {#MyAppVersion}
@@ -61,10 +66,10 @@ Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.i
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Messages]
-chinesesimplified.SetupWindowTitle=Robot-UI 3.0.0 安装向导
+chinesesimplified.SetupWindowTitle=Robot-UI {#MyAppVersion} 安装向导
 chinesesimplified.WelcomeLabel2=即将安装 [name/ver]。%n%n主程序、10 个扩展插件、示例工程和独立 ROV Simulator 将一并安装。
 chinesesimplified.FinishedLabel=Robot-UI 已成功安装。%n%n点击“完成”退出安装向导，或选择下方选项立即运行程序。
-english.SetupWindowTitle=Robot-UI 3.0.0 Setup
+english.SetupWindowTitle=Robot-UI {#MyAppVersion} Setup
 
 [Tasks]
 Name: "desktopicon"; Description: "创建 Robot-UI 桌面快捷方式(&D)"; GroupDescription: "附加任务:"
@@ -86,10 +91,10 @@ Source: "{#MyPayload}\bin\Dist-windows-x86_64\Robot-UI\vulkan-1.dll"; Flags: don
 ; Main application, sample projects, plugins and the standalone simulator.
 ; Excludes runtime logs from any previous test run; the app creates them as needed.
 Source: "{#MyPayload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "C:\Users\29164\Desktop\Robot-UI\Robot-UI-master\LICENSE.txt"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
+Source: "{#RepoRoot}\LICENSE.txt"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\Robot-UI"; Filename: "{app}\{#MyAppDir}\{#MyAppExe}"; WorkingDir: "{app}\{#MyAppDir}"; Comment: "Robot-UI 3.0.0"
+Name: "{group}\Robot-UI"; Filename: "{app}\{#MyAppDir}\{#MyAppExe}"; WorkingDir: "{app}\{#MyAppDir}"; Comment: "Robot-UI {#MyAppVersion}"
 Name: "{group}\ROV Simulator"; Filename: "{app}\{#MySimDir}\bin\Dist-windows-x86_64\{#MySimExe}"; WorkingDir: "{app}\{#MySimDir}"; Comment: "ROV Simulator (MuJoCo)"
 Name: "{group}\卸载 Robot-UI"; Filename: "{uninstallexe}"; Comment: "卸载 Robot-UI"
 Name: "{autodesktop}\Robot-UI"; Filename: "{app}\{#MyAppDir}\{#MyAppExe}"; WorkingDir: "{app}\{#MyAppDir}"; Tasks: desktopicon
@@ -157,7 +162,7 @@ begin
     wpWelcome,
     '运行条件检查',
     '避免安装后打不开，请先确认以下条件。',
-    'Robot-UI 3.0.0 运行条件',
+    'Robot-UI {#MyAppVersion} 运行条件',
     BuildPreflightMessage(PreflightResult));
   RequirementsPageID := RequirementsPage.ID;
 end;

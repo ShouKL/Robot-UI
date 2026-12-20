@@ -1,16 +1,13 @@
+// ============================================================================
+// File   : plugins/sdk/rui_ui.h
+// Module : Plugin / SDK
+// Brief  : 封装基于 ImGui 主题色的插件 UI 配色、度量与排版辅助
+// Details:
+//   - Color 命名空间封装 ImGui 主题色读取、IsLightTheme 与语义色 Adjust
+//   - Metrics 命名空间提供基于字号和样式的 RowHeight、IconSize 与间距度量
+//   - 提供 SectionTitle 分节标题与 BeginKvTable/KvRow 键值表格绘制辅助
+// ============================================================================
 #pragma once
-// ============================================================================
-// rui_ui.h — 插件与宿主共用的界面语义色 / 度量（header-only）
-// ----------------------------------------------------------------------------
-// 只依赖 imgui.h，不依赖任何宿主符号，因此：
-//   · 宿主面板直接用它（Robot-UI/src/UiStyle.h 转发到这里）
-//   · 插件也可以用它（plugins/<name> 里 #include "../sdk/rui_ui.h"）
-//
-// 这样「跟随 UI Theme 插件」是默认行为：所有颜色都从 ImGuiStyle 推导，
-// 而不是写死 IM_COL32。
-//
-// 约定：面板与插件里不要再出现 IM_COL32( 字面量，除非是品牌色板（图标底色等）。
-// ============================================================================
 
 #include <imgui.h>
 
@@ -19,21 +16,22 @@
 namespace rui::ui
 {
 
+// ----------------------------------------------------------------------------
+// 主题自适应色彩工具
+// ----------------------------------------------------------------------------
+// 基于当前 ImGui 样式色表派生自适应主题颜色与辅助函数
 namespace Color
 {
 inline ImVec4 V4(ImGuiCol idx) { return ImGui::GetStyleColorVec4(idx); }
 inline ImU32  U32(ImVec4 c)    { return ImGui::ColorConvertFloat4ToU32(c); }
 
-// ---- 文字 ----
 inline ImU32 Text()      { return U32(V4(ImGuiCol_Text)); }
 inline ImU32 TextMuted() { return U32(V4(ImGuiCol_TextDisabled)); }
 
-// ---- 强调 ----
 inline ImU32 Accent()     { return U32(V4(ImGuiCol_CheckMark)); }
 inline ImU32 AccentSoft() { return U32(V4(ImGuiCol_HeaderActive)); }
 inline ImU32 Highlight()  { return U32(V4(ImGuiCol_ButtonHovered)); }
 
-// ---- 容器 ----
 inline ImU32 WindowBg() { return U32(V4(ImGuiCol_WindowBg)); }
 inline ImU32 ChildBg()  { return U32(V4(ImGuiCol_ChildBg)); }
 inline ImU32 FrameBg()  { return U32(V4(ImGuiCol_FrameBg)); }
@@ -41,7 +39,7 @@ inline ImU32 Border()   { return U32(V4(ImGuiCol_Border)); }
 inline ImU32 Separator(){ return U32(V4(ImGuiCol_Separator)); }
 inline ImU32 PopupBg()  { return U32(V4(ImGuiCol_PopupBg)); }
 
-// ---- 列表行 ----
+// 依据选中与悬停状态返回行背景色，常规状态返回 0
 inline ImU32 RowBg(bool hovered, bool selected)
 {
     if (selected) return U32(V4(ImGuiCol_HeaderActive));
@@ -49,25 +47,28 @@ inline ImU32 RowBg(bool hovered, bool selected)
     return 0;
 }
 
-// ---- 半透明叠色：深色主题用白、浅色主题用黑 ----
+// 根据 WindowBg 相对亮度判断当前是否处于浅色主题
 inline bool IsLightTheme()
 {
     const ImVec4 bg = V4(ImGuiCol_WindowBg);
+    // 按 Rec.709 相对亮度公式加权计算窗口背景亮度
     const float luma = 0.2126f * bg.x + 0.7152f * bg.y + 0.0722f * bg.z;
     return luma > 0.5f;
 }
 
+// 生成与主题明暗相反的单色半透明遮罩，alpha 取值 0 到 1
 inline ImU32 Overlay(float alpha)
 {
     const int v = IsLightTheme() ? 0 : 255;
     return IM_COL32(v, v, v, (int)(alpha * 255.0f));
 }
 
-// ---- 状态色：按背景亮度自动提亮/压暗，深浅主题都能读 ----
+// 按当前主题明暗调校基础状态色，提升前景对比可读性
 inline ImU32 Adjust(ImU32 base)
 {
     ImVec4 c = ImGui::ColorConvertU32ToFloat4(base);
 
+    // 浅色主题等比压暗 RGB，深色主题在非饱和峰值时适度提亮
     if (IsLightTheme())
     {
         c.x *= 0.55f; c.y *= 0.55f; c.z *= 0.55f;
@@ -90,7 +91,6 @@ inline ImU32 Danger()  { return Adjust(IM_COL32(230, 110, 100, 255)); }
 inline ImU32 Warning() { return Adjust(IM_COL32(200, 160, 90, 255)); }
 inline ImU32 Info()    { return Adjust(IM_COL32(90, 170, 240, 255)); }
 
-// ---- 语义色板的 ImVec4 版本（TextColored / PushStyleColor 用） ----
 inline ImVec4 TextV4()      { return V4(ImGuiCol_Text); }
 inline ImVec4 TextMutedV4() { return V4(ImGuiCol_TextDisabled); }
 inline ImVec4 AccentV4()    { return V4(ImGuiCol_CheckMark); }
@@ -107,10 +107,9 @@ inline ImVec4 HeaderV4()    { return V4(ImGuiCol_Header); }
 inline ImVec4 BorderV4()    { return V4(ImGuiCol_Border); }
 inline ImVec4 PopupBgV4()   { return V4(ImGuiCol_PopupBg); }
 
-// 不透明容器底色（节点体、画布等）
 inline ImU32 PanelBg()      { return U32(V4(ImGuiCol_ChildBg)); }
 
-// 文字背后的小底板（图上的坐标标签）：与背景同色，只调透明度
+// 以指定透明度 alpha 覆写 WindowBg 通道返回底色
 inline ImU32 Backdrop(float alpha)
 {
     ImVec4 bg = V4(ImGuiCol_WindowBg);
@@ -118,8 +117,12 @@ inline ImU32 Backdrop(float alpha)
     return U32(bg);
 }
 
-} // namespace Color
+}
 
+// ----------------------------------------------------------------------------
+// 字号驱动度量与通用布局控件
+// ----------------------------------------------------------------------------
+// 依据当前 ImGui 字体大小与样式间距换算的动态布局尺寸
 namespace Metrics
 {
 inline float FontSize()  { return ImGui::GetFontSize(); }
@@ -129,6 +132,43 @@ inline float TileSize()  { return FontSize() * 1.9f; }
 inline float PadX()      { return ImGui::GetStyle().WindowPadding.x; }
 inline float Gap()       { return ImGui::GetStyle().ItemSpacing.x; }
 inline float SmallGap()  { return ImGui::GetStyle().ItemSpacing.y * 0.5f; }
-} // namespace Metrics
+}
 
-} // namespace rui::ui
+// 绘制带可选同行附注文本与底部分隔线的分区标题栏
+inline void SectionTitle(const char* title, const char* note = nullptr, bool muted = false)
+{
+    ImGui::Spacing();
+    if (muted)
+        ImGui::TextDisabled("%s", title);
+    else
+        ImGui::TextUnformatted(title);
+    if (note && *note)
+    {
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", note);
+    }
+    ImGui::Separator();
+}
+
+// 开启固定标签列宽、自适应值列宽的两列键值属性表
+inline bool BeginKvTable(const char* id, float labelWidth = 108.0f)
+{
+    // 返回 true 时调用方需配对调用 ImGui::EndTable
+    if (!ImGui::BeginTable(id, 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_PadOuterX))
+        return false;
+    ImGui::TableSetupColumn("k", ImGuiTableColumnFlags_WidthFixed, labelWidth);
+    ImGui::TableSetupColumn("v", ImGuiTableColumnFlags_WidthStretch);
+    return true;
+}
+
+// 向键值表写入一行记录，value 为空时显示短横线并自动换行
+inline void KvRow(const char* label, const char* value)
+{
+    ImGui::TableNextRow();
+    ImGui::TableSetColumnIndex(0);
+    ImGui::TextDisabled("%s", label);
+    ImGui::TableSetColumnIndex(1);
+    ImGui::TextWrapped("%s", value ? value : "-");
+}
+
+}

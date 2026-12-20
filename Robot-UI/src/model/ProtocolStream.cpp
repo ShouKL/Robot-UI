@@ -1,7 +1,13 @@
-// ==========================================================================
-// ProtocolStream.cpp — 按 .protocol 帧定义做流式切帧（不含 CRC 实现）
-// ==========================================================================
-#include "ProtocolStream.h"
+// ============================================================================
+// File   : Robot-UI/src/model/ProtocolStream.cpp
+// Module : Model / Protocol
+// Brief  : 实现 FrameStream 基于固定锚点扫描的字节流帧定界与缓冲管理
+// Details:
+//   - FrameStream 构造函数编码启用帧模板，提取连续 Fixed 字段作为同步锚点与偏移
+//   - Push 与 TrimOverflow/TrimWithoutAnchor 维护缓冲区上限并统计丢弃字节
+//   - Peek 在缓冲区搜索最早匹配锚点定位候选帧，配合 Accept/Reject/Reset 消费
+// ============================================================================
+#include "model/ProtocolStream.h"
 
 #include <algorithm>
 #include <limits>
@@ -14,6 +20,10 @@ namespace proto
         constexpr size_t kMaxBuffer = 64 * 1024;
     }
 
+    // ----------------------------------------------------------------------------
+    // 初始化与锚点提取
+    // ----------------------------------------------------------------------------
+    // 遍历启用帧生成模板字节并提取首个连续 Fixed 字段序列作为同步锚点
     FrameStream::FrameStream(const Model& model, const std::vector<Frame>& frames, bool packetized)
         : m_Model(&model), m_Packetized(packetized)
     {
@@ -30,8 +40,7 @@ namespace proto
                 continue;
             }
 
-            // 用 Encode 生成一份“模板帧”，锚点字节直接从这里取，
-            // 避免在切帧器里再写一套字段编码（单一真相）。
+            // 通过空值编码生成帧模板，用于提取 Fixed 字段的实际字节模式
             std::vector<uint8_t> tmpl;
             if (!model.Encode(f, {}, tmpl) || tmpl.size() < (size_t)total)
             {
@@ -40,7 +49,6 @@ namespace proto
                 continue;
             }
 
-            // 第一段连续的 fixed 字段 = 锚点（用户把任何常量字段放哪都行）
             int first = -1;
             for (int i = 0; i < (int)f.fields.size(); ++i)
             {
@@ -58,6 +66,7 @@ namespace proto
                 continue;
             }
 
+            // 合并从首个 Fixed 字段起的连续 Fixed 字段以最大化锚点区分度
             size_t offset = (size_t)Model::RowOffset(f, first);
             size_t end = offset + (size_t)Model::RowSize(f.fields[first]);
             for (int i = first + 1; i < (int)f.fields.size(); ++i)
@@ -90,6 +99,10 @@ namespace proto
             m_Error = "没有可用的接收帧定义";
     }
 
+    // ----------------------------------------------------------------------------
+    // 数据写入与帧扫描
+    // ----------------------------------------------------------------------------
+    // 追加输入字节到缓冲区并在超过两倍阈值时触发溢出裁剪
     void FrameStream::Push(const uint8_t* data, size_t size)
     {
         if (!data || size == 0)
@@ -100,6 +113,7 @@ namespace proto
             TrimOverflow();
     }
 
+    // 在缓冲区中搜索最靠前的帧锚点并输出完整候选帧切片
     bool FrameStream::Peek(Frame& frame, const uint8_t*& bytes, size_t& length)
     {
         m_HasCandidate = false;
@@ -108,7 +122,7 @@ namespace proto
         if (m_ScanPos > m_Buf.size())
             m_ScanPos = m_Buf.size();
 
-        // 循环处理“锚点太靠前 / 帧长不够 / 假锚点”等情况
+        // 限制单次扫描迭代上限，防止异常帧规格或高频短锚点导致死循环
         for (int guard = 0; guard < 4096; ++guard)
         {
             size_t bestPos = kNone;
@@ -116,7 +130,11 @@ namespace proto
             for (size_t si = 0; si < m_Specs.size(); ++si)
             {
                 const Spec& sp = m_Specs[si];
-                auto it = std::search(m_Buf.begin() + (std::ptrdiff_t)m_ScanPos,
+                // 同位置被拒绝后跳过索引不大于上次候选的规格，避免重复匹配同一锚点
+                const size_t searchFrom = (si < m_ScanSpecStart) ? (m_ScanPos + 1) : m_ScanPos;
+                if (searchFrom >= m_Buf.size())
+                    continue;
+                auto it = std::search(m_Buf.begin() + (std::ptrdiff_t)searchFrom,
                     m_Buf.end(), sp.anchor.begin(), sp.anchor.end());
                 if (it == m_Buf.end())
                     continue;
@@ -135,17 +153,28 @@ namespace proto
             }
 
             const Spec& sp = m_Specs[bestSpec];
+            // 锚点前字节不足以容纳帧头前置字段，跳过该误匹配并推进扫描起点
             if (bestPos < sp.anchorOffset)
             {
-                m_ScanPos = bestPos + 1;
+                if (bestSpec + 1 < m_Specs.size())
+                {
+                    m_ScanPos = bestPos;
+                    m_ScanSpecStart = bestSpec + 1;
+                }
+                else
+                {
+                    m_ScanPos = bestPos + 1;
+                    m_ScanSpecStart = 0;
+                }
                 continue;
             }
 
             const size_t start = bestPos - sp.anchorOffset;
+            // 已命中完整锚点但帧尾尚未到达，挂起等待后续数据并防溢出
             if (m_Buf.size() < start + sp.total)
             {
-                // 锚点在，但整帧还没到：保留，等下一次 Push
                 m_ScanPos = bestPos;
+                m_ScanSpecStart = bestSpec;
                 TrimOverflow();
                 return false;
             }
@@ -163,6 +192,10 @@ namespace proto
         return false;
     }
 
+    // ----------------------------------------------------------------------------
+    // 候选帧确认与状态重置
+    // ----------------------------------------------------------------------------
+    // 消费当前候选帧及前置无效字节并重置扫描游标
     void FrameStream::Accept()
     {
         if (!m_HasCandidate)
@@ -172,22 +205,34 @@ namespace proto
             m_Stats.droppedBytes += m_CandStart;
         m_Buf.erase(m_Buf.begin(), m_Buf.begin() + (std::ptrdiff_t)end);
         m_ScanPos = 0;
+        m_ScanSpecStart = 0;
         m_HasCandidate = false;
         m_Stats.frames += 1;
     }
 
+    // 拒绝当前候选帧并推进规格索引或字节游标继续后续匹配
     void FrameStream::Reject()
     {
         if (!m_HasCandidate)
             return;
-        // 假锚点/坏帧：从锚点后 1 字节继续找，不能整块丢
-        m_ScanPos = m_CandPos + 1;
+        if (m_CandSpec + 1 < m_Specs.size())
+        {
+            m_ScanPos = m_CandPos;
+            m_ScanSpecStart = m_CandSpec + 1;
+        }
+        else
+        {
+            m_ScanPos = m_CandPos + 1;
+            m_ScanSpecStart = 0;
+        }
         m_HasCandidate = false;
         m_Stats.rejects += 1;
+        // 游标已越过当前缓冲区末尾时立即裁剪无效前缀避免重复扫描
         if (m_ScanPos >= m_Buf.size())
             TrimWithoutAnchor();
     }
 
+    // 仅在分包模式下丢弃当前数据包尾部残留字节并记录统计
     void FrameStream::DropRemainder()
     {
         if (!m_Packetized)
@@ -196,19 +241,26 @@ namespace proto
             m_Stats.droppedBytes += m_Buf.size();
         m_Buf.clear();
         m_ScanPos = 0;
+        m_ScanSpecStart = 0;
         m_HasCandidate = false;
     }
 
+    // 清空缓冲区并复位扫描游标和候选帧状态以重同步字节流
     void FrameStream::Reset()
     {
         m_Buf.clear();
         m_ScanPos = 0;
+        m_ScanSpecStart = 0;
         m_HasCandidate = false;
     }
 
+    // ----------------------------------------------------------------------------
+    // 缓冲区裁剪与防溢出
+    // ----------------------------------------------------------------------------
+    // 未命中锚点时截断缓冲区旧数据，仅保留可能构成跨包锚点的尾部字节
     void FrameStream::TrimWithoutAnchor()
     {
-        // 没有任何锚点：只保留“可能是锚点前半段”的尾巴
+        // 保留 m_MaxAnchor - 1 字节以衔接下一批数据中可能被拆分的锚点前缀
         const size_t keep = (m_MaxAnchor > 0) ? (m_MaxAnchor - 1) : 0;
         if (m_Buf.size() > keep)
         {
@@ -217,16 +269,20 @@ namespace proto
             m_Buf.erase(m_Buf.begin(), m_Buf.begin() + (std::ptrdiff_t)drop);
         }
         m_ScanPos = 0;
+        m_ScanSpecStart = 0;
     }
 
+    // 缓冲区超过 kMaxBuffer 时强制丢弃前半段旧数据防止内存膨胀
     void FrameStream::TrimOverflow()
     {
         if (m_Buf.size() <= kMaxBuffer)
             return;
+        // 回退保留半个 kMaxBuffer 窗口，同时清零扫描状态以保证游标有效
         const size_t drop = m_Buf.size() - kMaxBuffer / 2;
         m_Stats.droppedBytes += drop;
         m_Buf.erase(m_Buf.begin(), m_Buf.begin() + (std::ptrdiff_t)drop);
         m_ScanPos = 0;
+        m_ScanSpecStart = 0;
         m_HasCandidate = false;
     }
-} // namespace proto
+}

@@ -1,15 +1,11 @@
 // ============================================================================
-// slam_ins.cpp — SLAM 惯导可视化（专业字段映射界面）
-// ----------------------------------------------------------------------------
-// 设计参考 Foxglove Studio / PlotJuggler：
-//   · 左栏「可用字段」：协议帧 / 逻辑变量按组折叠，实时值预览（可开关），
-//     字段可拖拽、右键「绑定到…」；
-//   · 中栏「字段映射」：按 时间 / 姿态 / 位置 / 速度 / 角速度 分组，
-//     每行显示 参数位 / 已绑定帧字段 / 当前值 / 速率 / 解绑，支持拖入绑定；
-//   · 右栏「可视化」：人工地平仪（横滚+俯仰）、数值面板、姿态/位置/速度/
-//     角速度曲线、XY 轨迹；
-//   · 只订阅被绑定的字段（预览开关只订阅 protocol/logic 通道）；
-//   · 映射保存到插件数据目录 slam_ins_map.txt。
+// File   : plugins/slam_ins/slam_ins.cpp
+// Module : Plugin / Visualization
+// Brief  : 实现 SLAM INS 姿态位置通道映射与树形字段浏览器插件
+// Details:
+//   - 定义 Role 枚举、kRole 表与 Chan 结构体，绑定时间/姿态/位置/速度通道
+//   - 通过 OnCatalog/OnSample 维护采样缓存，将映射持久化至 slam_ins_map.txt
+//   - 借助 BuildFieldTree 与 DrawChannelBrowser 提供过滤预览及 RUI_CHANNEL 拖拽
 // ============================================================================
 #include <imgui.h>
 #include "im3d.h"
@@ -37,11 +33,18 @@
 #endif
 
 #include "rui_plugin.h"
+#include "rui_util.h"
+#include "rui_channel_tree.h"
 #include "../sdk/rui_ui.h"
 
 namespace
 {
     namespace ui = rui::ui;
+
+    // ----------------------------------------------------------------------------
+    // 通道角色定义与全局状态
+    // ----------------------------------------------------------------------------
+    // 定义 SLAM/INS 位姿与运动学所需的 14 个标准数据角色索引
     enum Role
     {
         R_TS, R_QW, R_QX, R_QY, R_QZ,
@@ -51,32 +54,34 @@ namespace
         R_COUNT
     };
 
+    // 描述单个数据角色的持久化键名、显示标签、物理单位及分组索引
     struct RoleDef
     {
         const char* key;
         const char* label;
         const char* unit;
-        int         cat;      // 0 时间 1 姿态 2 位置 3 速度 4 角速度
+        int         cat;
     };
     const RoleDef kRole[R_COUNT] = {
-        { "timestamp", "时间戳",     "ms",    0 },
-        { "qw", "四元数 W", "",        1 },
-        { "qx", "四元数 X", "",        1 },
-        { "qy", "四元数 Y", "",        1 },
-        { "qz", "四元数 Z", "",        1 },
-        { "x",  "位置 X",   "m",       2 },
-        { "y",  "位置 Y",   "m",       2 },
-        { "z",  "位置 Z",   "m",       2 },
-        { "vx", "速度 VX",  "m/s",     3 },
-        { "vy", "速度 VY",  "m/s",     3 },
-        { "vz", "速度 VZ",  "m/s",     3 },
-        { "wx", "角速度 WX", "rad/s",  4 },
-        { "wy", "角速度 WY", "rad/s",  4 },
-        { "wz", "角速度 WZ", "rad/s",  4 } };
-    const char* kCatName[5] = { "时间", "姿态（四元数）", "位置", "速度", "角速度" };
+        { "timestamp", "Timestamp",    "ms",    0 },
+        { "qw", "Quat W",       "",        1 },
+        { "qx", "Quat X",       "",        1 },
+        { "qy", "Quat Y",       "",        1 },
+        { "qz", "Quat Z",       "",        1 },
+        { "x",  "Pos X",        "m",       2 },
+        { "y",  "Pos Y",        "m",       2 },
+        { "z",  "Pos Z",        "m",       2 },
+        { "vx", "Vel VX",       "m/s",     3 },
+        { "vy", "Vel VY",       "m/s",     3 },
+        { "vz", "Vel VZ",       "m/s",     3 },
+        { "wx", "AngVel WX",    "rad/s",   4 },
+        { "wy", "AngVel WY",    "rad/s",   4 },
+        { "wz", "AngVel WZ",    "rad/s",   4 } };
+    const char* kCatName[5] = { "Time", "Attitude (Quaternion)", "Position", "Velocity", "Angular Velocity" };
     const int   kCatBegin[5] = { R_TS, R_QW, R_X, R_VX, R_WX };
     const int   kCatEnd[5] = { R_TS + 1, R_QZ + 1, R_Z + 1, R_VZ + 1, R_WZ + 1 };
 
+    // 缓存数据通道的元信息、最新采样数值及其最近更新时间戳
     struct Chan
     {
         RuiChannelMeta meta{};
@@ -97,8 +102,6 @@ namespace
     std::vector<float> g_HY[R_COUNT];
     double      g_T0[R_COUNT] = {};
 
-
-    // 预览：订阅全部 protocol/logic 通道显示实时值（不影响绑定订阅）
     std::map<std::string, int> g_PrevTok;
 
     bool        g_Paused = false;
@@ -112,39 +115,25 @@ namespace
     char        g_Status[256] = {};
     std::map<std::string, bool> g_Open;
 
-    struct TreeNode
-    {
-        std::string label;
-        std::string path;
-        std::map<std::string, TreeNode> children;
-        std::vector<std::string> channels;
-    };
+    using TreeNode = rui::ChannelTreeNode;
 
-    // 缓存目录：插件自身所在的文件夹下 data/（<插件目录>/data）
-    void PluginModuleAnchor() {}
+    // ----------------------------------------------------------------------------
+    // 路径工具与基础辅助
+    // ----------------------------------------------------------------------------
+    // 获取并确保插件模块同级 data 目录存在，定位失败时回退当前目录
     std::string DataDir()
     {
+        // 通过自身函数地址反查模块目录，并用局部静态变量缓存结果
         static const std::string dir = []() -> std::string
         {
-#ifdef _WIN32
-            HMODULE hm = nullptr;
-            if (GetModuleHandleExW(
-                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                    reinterpret_cast<LPCWSTR>(&PluginModuleAnchor), &hm))
+            const std::string self = rui::ModuleDir(reinterpret_cast<const void*>(&DataDir));
+            if (!self.empty())
             {
-                wchar_t buf[4096];
-                const DWORD n = GetModuleFileNameW(hm, buf, (DWORD)(sizeof(buf) / sizeof(buf[0])));
-                if (n > 0)
-                {
-                    std::filesystem::path p(buf);
-                    p = p.parent_path() / "data";
-                    std::error_code ec;
-                    std::filesystem::create_directories(p, ec);
-                    const std::u8string u8 = p.u8string();
-                    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
-                }
+                const std::filesystem::path p = rui::Utf8Path(self) / "data";
+                std::error_code ec;
+                std::filesystem::create_directories(p, ec);
+                return rui::PathToUtf8(p);
             }
-#endif
             return std::string(".");
         }();
         return dir;
@@ -153,19 +142,10 @@ namespace
     bool g_LoadingMap = false;
     void SaveMap(bool quiet = false);
 
-    std::string Lower(std::string s)
-    {
-        std::transform(s.begin(), s.end(), s.begin(),
-            [](unsigned char c) { return (char)std::tolower(c); });
-        return s;
-    }
     bool IsProtocolId(const std::string& id) { return id.find("/protocol/") != std::string::npos; }
     bool IsLogicId(const std::string& id) { return id.find("/graph/") != std::string::npos; }
-    std::string LeafOf(const std::string& id)
-    {
-        const size_t p = id.rfind('/');
-        return p == std::string::npos ? id : id.substr(p + 1);
-    }
+    std::string LeafOf(const std::string& id) { return rui::ChannelLeafLabel(id); }
+    // 按 printf 风格格式化写入底部状态栏提示文本
     void SetStatus(const char* fmt, ...)
     {
         va_list args;
@@ -174,7 +154,10 @@ namespace
         va_end(args);
     }
 
-    // ---- 图标（VS Code Codicons 风格，ImDrawList 矢量绘制，无需字体/纹理） ----
+    // ----------------------------------------------------------------------------
+    // 矢量图标与交互按钮绘制
+    // ----------------------------------------------------------------------------
+    // 定义插件侧栏与工具栏使用的内置矢量图标标识
     enum Icon
     {
         IC_TREE, IC_FIELD, IC_GRAPH, IC_SEARCH, IC_CHEV_L, IC_CHEV_R,
@@ -182,6 +165,7 @@ namespace
         IC_PLUS, IC_MINUS, IC_BOX, IC_BOX_ON, IC_BOX_PART
     };
 
+    // 使用 ImGui DrawList 在指定中心与尺寸内绘制矢量图标
     void DrawIcon(ImDrawList* dl, Icon k, ImVec2 c, float s, ImU32 col)
     {
         const float x = c.x, y = c.y, r = s * 0.5f;
@@ -196,11 +180,7 @@ namespace
             }
             break;
         case IC_FIELD:
-            for (int i = -1; i <= 1; ++i)
-            {
-                dl->AddCircleFilled(ImVec2(x - r * 0.62f, y + i * r * 0.55f), r * 0.13f, col);
-                dl->AddLine(ImVec2(x - r * 0.34f, y + i * r * 0.55f), ImVec2(x + r * 0.68f, y + i * r * 0.55f), col, 1.4f);
-            }
+            ui::DrawSubIcon(dl, ui::SI_FIELD, c, s, col);
             break;
         case IC_GRAPH:
         {
@@ -249,29 +229,16 @@ namespace
             dl->AddLine(ImVec2(x - r * 0.8f, y), ImVec2(x + r * 0.8f, y), col, 1.2f);
             dl->AddLine(ImVec2(x, y - r * 0.8f), ImVec2(x, y + r * 0.8f), col, 1.2f);
             break;
-        case IC_PLUS:
-            dl->AddLine(ImVec2(x - r * 0.55f, y), ImVec2(x + r * 0.55f, y), col, 1.8f);
-            dl->AddLine(ImVec2(x, y - r * 0.55f), ImVec2(x, y + r * 0.55f), col, 1.8f);
-            break;
-        case IC_MINUS:
-            dl->AddLine(ImVec2(x - r * 0.55f, y), ImVec2(x + r * 0.55f, y), col, 1.8f);
-            break;
-        case IC_BOX:
-            dl->AddRect(ImVec2(x - r * 0.6f, y - r * 0.6f), ImVec2(x + r * 0.6f, y + r * 0.6f), col, 1.0f, 0, 1.3f);
-            break;
-        case IC_BOX_ON:
-            dl->AddRect(ImVec2(x - r * 0.6f, y - r * 0.6f), ImVec2(x + r * 0.6f, y + r * 0.6f), col, 1.0f, 0, 1.3f);
-            dl->AddLine(ImVec2(x - r * 0.32f, y), ImVec2(x - r * 0.05f, y + r * 0.32f), col, 1.7f);
-            dl->AddLine(ImVec2(x - r * 0.05f, y + r * 0.32f), ImVec2(x + r * 0.42f, y - r * 0.32f), col, 1.7f);
-            break;
-        case IC_BOX_PART:
-            dl->AddRect(ImVec2(x - r * 0.6f, y - r * 0.6f), ImVec2(x + r * 0.6f, y + r * 0.6f), col, 1.0f, 0, 1.3f);
-            dl->AddLine(ImVec2(x - r * 0.3f, y), ImVec2(x + r * 0.3f, y), col, 1.7f);
-            break;
+        case IC_PLUS:     ui::DrawSubIcon(dl, ui::SI_PLUS, c, s, col); break;
+        case IC_MINUS:    ui::DrawSubIcon(dl, ui::SI_MINUS, c, s, col); break;
+        case IC_BOX:      ui::DrawSubIcon(dl, ui::SI_BOX, c, s, col); break;
+        case IC_BOX_ON:   ui::DrawSubIcon(dl, ui::SI_BOX_ON, c, s, col); break;
+        case IC_BOX_PART: ui::DrawSubIcon(dl, ui::SI_BOX_PART, c, s, col); break;
         default: break;
         }
     }
 
+    // 渲染带悬停与激活高亮的无边框图标按钮，并附加可选悬浮提示
     bool IconButton(const char* id, Icon icon, const char* tip, bool active = false, float size = 24.0f)
     {
         const ImVec2 p = ImGui::GetCursorScreenPos();
@@ -289,23 +256,10 @@ namespace
         return pressed;
     }
 
-    void PanelHeader(const char* title, Icon icon, bool* open)
-    {
-        ImDrawList* dl = ImGui::GetWindowDrawList();
-        const ImVec2 p = ImGui::GetCursorScreenPos();
-        const float h = 24.0f;
-        const float w = ImGui::GetContentRegionAvail().x;
-        dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h),
-            ui::Color::U32(ui::Color::HeaderV4()), 3.0f);
-        DrawIcon(dl, icon, ImVec2(p.x + 14.0f, p.y + h * 0.5f), 14.0f, ui::Color::TextMuted());
-        dl->AddText(ImVec2(p.x + 28.0f, p.y + (h - ImGui::GetTextLineHeight()) * 0.5f),
-            ui::Color::Text(), title);
-        ImGui::SetCursorScreenPos(ImVec2(p.x + w - h, p.y));
-        if (IconButton("##collapse", *open ? IC_CHEV_L : IC_CHEV_R, "收起 / 展开", false, h))
-            *open = !*open;
-        ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + h + 2.0f));
-        ImGui::Dummy(ImVec2(w, 0));
-    }
+    // ----------------------------------------------------------------------------
+    // 采样回调与历史缓冲管理
+    // ----------------------------------------------------------------------------
+    // 清空指定角色的历史采样曲线、当前数值及更新频率统计
     void ClearHistory(int r)
     {
         g_HX[r].clear();
@@ -316,9 +270,11 @@ namespace
         g_PrevT[r] = 0.0;
     }
 
+    // 角色绑定采样回调，解析多类型数值、估算频率并追加时序曲线
     void OnSample(const RuiSample* s, void* user)
     {
         if (!s) return;
+        // 将透传 user 指针直接解码为角色枚举索引，避免额外堆分配
         const int r = (int)(intptr_t)user;
         if (r < 0 || r >= R_COUNT) return;
         double v = 0.0;
@@ -327,7 +283,6 @@ namespace
         else if (s->type == RUI_VALUE_BOOL && s->data) v = *(const uint8_t*)s->data ? 1.0 : 0.0;
         else return;
         const double now = ImGui::GetTime();
-        // 左侧列表的值：被绑定的字段同样是订阅的，也要刷新列表里的当前值
         if (s->channel)
         {
             auto itc = g_Chans.find(s->channel);
@@ -338,6 +293,7 @@ namespace
                 itc->second.time = now;
             }
         }
+        // 采用 0.8/0.2 指数滑动平均平滑估算通道瞬时采样频率
         if (g_PrevT[r] > 0.0 && now > g_PrevT[r])
             g_Rate[r] = g_Rate[r] * 0.8f + (float)(1.0 / (now - g_PrevT[r])) * 0.2f;
         g_PrevT[r] = now;
@@ -349,6 +305,7 @@ namespace
         if (g_HX[r].empty()) g_T0[r] = t;
         g_HX[r].push_back((float)(t - g_T0[r]));
         g_HY[r].push_back((float)v);
+        // 曲线点数超 4000 时一次性裁剪前四分之一旧点，平摊头部擦除开销
         const size_t cap = 4000;
         if (g_HX[r].size() > cap)
         {
@@ -358,6 +315,7 @@ namespace
         }
     }
 
+    // 预览订阅采样回调，仅刷新对应通道的最新数值而不记录曲线历史
     void OnPreviewSample(const RuiSample* s, void*)
     {
         if (!s || !s->channel) return;
@@ -373,6 +331,10 @@ namespace
         it->second.time = ImGui::GetTime();
     }
 
+    // ----------------------------------------------------------------------------
+    // 预览订阅与角色绑定控制
+    // ----------------------------------------------------------------------------
+    // 退订所有已开启的预览通道并清空预览句柄映射表
     void StopPreview()
     {
         for (auto& kv : g_PrevTok)
@@ -380,6 +342,7 @@ namespace
         g_PrevTok.clear();
     }
 
+    // 批量以 100ms 周期订阅所有未订阅的协议和逻辑通道用于实时预览
     void StartPreview()
     {
         for (const auto& kv : g_Chans)
@@ -389,7 +352,7 @@ namespace
             const int tok = rui::SubscribeChannel(kv.first.c_str(), 100, &OnPreviewSample, nullptr);
             if (tok > 0) g_PrevTok[kv.first] = tok;
         }
-        SetStatus("已订阅 %d 个字段", (int)g_PrevTok.size());
+        SetStatus("Subscribed to %d field(s)", (int)g_PrevTok.size());
     }
 
     bool IsPreviewSubscribed(const std::string& id) { return g_PrevTok.find(id) != g_PrevTok.end(); }
@@ -403,6 +366,7 @@ namespace
         }
         return false;
     }
+    // 按开关状态单独订阅或退订指定通道的 100ms 实时预览流
     void SubscribePreview(const std::string& id, bool on)
     {
         auto it = g_PrevTok.find(id);
@@ -419,6 +383,7 @@ namespace
         }
     }
 
+    // 解除指定角色的通道绑定并清空历史，非加载态下自动保存映射
     void Unbind(int r)
     {
         if (g_Token[r] > 0) { rui::UnsubscribeChannel(g_Token[r]); g_Token[r] = 0; }
@@ -426,6 +391,7 @@ namespace
         ClearHistory(r);
         if (!g_LoadingMap) SaveMap(true);
     }
+    // 将角色绑定至指定通道并创建 50ms 采样订阅，非加载态自动持久化
     void Bind(int r, const std::string& id)
     {
         if (r < 0 || r >= R_COUNT) return;
@@ -434,57 +400,43 @@ namespace
         g_Bind[r] = id;
         ClearHistory(r);
         g_Token[r] = rui::SubscribeChannel(id.c_str(), 50, &OnSample, (void*)(intptr_t)r);
-        if (g_Token[r] <= 0) SetStatus("订阅失败: %s", id.c_str());
+        if (g_Token[r] <= 0) SetStatus("Subscribe failed: %s", id.c_str());
         if (!g_LoadingMap) SaveMap(true);
     }
 
+    // 校验通道 ID 是否满足协议/逻辑类型开关与关键字大小写不敏感过滤
     bool MatchesFilter(const std::string& id)
     {
-        // 只展示 protocol 字段与 logic 变量；系统/输入类通道不在这里列出
         if (!IsProtocolId(id) && !IsLogicId(id)) return false;
         if (!g_ShowProto && IsProtocolId(id)) return false;
         if (!g_ShowLogic && IsLogicId(id)) return false;
-        if (g_Filter[0] && Lower(id).find(Lower(g_Filter)) == std::string::npos) return false;
+        if (g_Filter[0] && rui::ToLower(id).find(rui::ToLower(g_Filter)) == std::string::npos) return false;
         return true;
     }
 
-    std::string FindAuto(int r)
-    {
-        const std::string want = std::string("/") + kRole[r].key;
-        for (const auto& kv : g_Chans)
-        {
-            const std::string& id = kv.first;
-            if (!IsProtocolId(id)) continue;
-            if (id.size() < want.size() || id.compare(id.size() - want.size(), want.size(), want) != 0) continue;
-            const std::string head = id.substr(0, id.size() - want.size());
-            if (head.size() >= 5 && head.compare(head.size() - 5, 5, "/INS/") == 0)
-                return id;
-        }
-        return {};
-    }
-    void AutoBind()
-    {
-        int n = 0;
-        for (int r = 0; r < R_COUNT; ++r)
-        {
-            const std::string id = FindAuto(r);
-            if (!id.empty()) { Bind(r, id); ++n; }
-        }
-        SetStatus("自动匹配了 %d / %d 个字段", n, (int)R_COUNT);
-    }
-
+    // ----------------------------------------------------------------------------
+    // 映射配置持久化与目录树
+    // ----------------------------------------------------------------------------
+    // 将全部角色与通道 ID 的映射关系以键值对写入配置文件
     void SaveMap(bool quiet)
     {
-        std::ofstream f(MapFile(), std::ios::binary | std::ios::trunc);
-        if (!f) { SetStatus("无法写入 %s", MapFile().c_str()); return; }
+        const auto p = rui::Utf8Path(MapFile());
+        if (p.has_parent_path())
+        {
+            std::error_code ec;
+            std::filesystem::create_directories(p.parent_path(), ec);
+        }
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        if (!f) { SetStatus("Failed to write %s", MapFile().c_str()); return; }
         for (int r = 0; r < R_COUNT; ++r)
             f << kRole[r].key << "=" << g_Bind[r] << "\n";
-        if (!quiet) SetStatus("映射已保存");
+        if (!quiet) SetStatus("Mapping saved");
     }
+    // 从映射文件解析键值对并批量恢复对应角色的通道绑定与订阅
     void LoadMap()
     {
-        std::ifstream f(MapFile(), std::ios::binary);
-        if (!f) { SetStatus("没有已保存的映射"); return; }
+        std::ifstream f(rui::Utf8Path(MapFile()), std::ios::binary);
+        if (!f) { SetStatus("No saved mapping found"); return; }
         std::map<std::string, std::string> m;
         std::string line;
         while (std::getline(f, line))
@@ -495,6 +447,7 @@ namespace
             m[line.substr(0, p)] = line.substr(p + 1);
         }
         int n = 0;
+        // 加载期间置位 g_LoadingMap，防止 Bind 内部反复触发文件写回
         g_LoadingMap = true;
         for (int r = 0; r < R_COUNT; ++r)
         {
@@ -502,9 +455,10 @@ namespace
             if (it != m.end() && !it->second.empty()) { Bind(r, it->second); ++n; }
         }
         g_LoadingMap = false;
-        SetStatus("已读取映射（%d 个字段）", n);
+        SetStatus("Loaded mapping (%d fields)", n);
     }
 
+    // 通道目录变更回调，处理通道增删并保留已有通道的实时采样状态
     void OnCatalog(const RuiCatalogEvent* ev, void*)
     {
         if (!ev) return;
@@ -516,6 +470,7 @@ namespace
             return;
         }
         Chan& c = g_Chans[id];
+        // 目录刷新重建元信息时显式保留原有的 has 与 value 采样快照
         const bool had = c.has;
         const double oldVal = c.value;
         c.meta = ev->meta;
@@ -530,108 +485,21 @@ namespace
         return !g_HasVal[r] || (ImGui::GetTime() - g_ValTime[r]) > 1.0;
     }
 
-    // ---- 左栏：可用字段（层级树 / 搜索 / 折叠） ------------------------------
-    std::vector<std::string> SplitChannelPath(const std::string& id)
-    {
-        std::vector<std::string> segments;
-        size_t start = 0;
-        while (start <= id.size())
-        {
-            const size_t slash = id.find('/', start);
-            const size_t end = slash == std::string::npos ? id.size() : slash;
-            segments.push_back(id.substr(start, end - start));
-            if (slash == std::string::npos)
-                break;
-            start = slash + 1;
-        }
-        return segments;
-    }
-    bool IsFieldCategory(const std::string& category)
-    {
-        return category == "protocol" || category == "graph";
-    }
-    std::string FieldCategoryName(const std::string& category)
-    {
-        return category == "protocol" ? "Protocol" : "Logic";
-    }
-    TreeNode& EnsureFieldNode(std::map<std::string, TreeNode>& siblings,
-        const std::string& label, const std::string& path)
-    {
-        auto it = siblings.find(path);
-        if (it == siblings.end())
-        {
-            TreeNode node;
-            node.label = label;
-            node.path = path;
-            it = siblings.emplace(path, std::move(node)).first;
-        }
-        return it->second;
-    }
+    // 筛选符合条件的通道并按协议和逻辑两大顶层分类构建通道树
     std::map<std::string, TreeNode> BuildFieldTree()
     {
-        std::map<std::string, TreeNode> roots;
-        std::set<std::string> systems;
+        std::vector<std::string> ids;
         for (const auto& kv : g_Chans)
-        {
-            if (!MatchesFilter(kv.first))
-                continue;
-            const auto segs = SplitChannelPath(kv.first);
-            if (segs.size() >= 2 && IsFieldCategory(segs[1]))
-                systems.insert(segs[0]);
-        }
-        const bool categoryFirst = systems.size() <= 1;
-        for (const auto& kv : g_Chans)
-        {
-            const std::string& id = kv.first;
-            if (!MatchesFilter(id))
-                continue;
-            const auto segs = SplitChannelPath(id);
-            if (segs.empty())
-                continue;
-
-            std::string rootLabel, rootPath;
-            size_t restStart = 1;
-            if (categoryFirst)
-            {
-                if (segs.size() >= 2 && IsFieldCategory(segs[1]))
-                {
-                    rootLabel = FieldCategoryName(segs[1]);
-                    rootPath = segs[0] + "/" + segs[1];
-                    restStart = 2;
-                }
-                else
-                {
-                    rootLabel = IsFieldCategory(segs[0]) ? FieldCategoryName(segs[0]) : segs[0];
-                    rootPath = segs[0];
-                }
-            }
-            else
-            {
-                rootLabel = segs[0];
-                rootPath = segs[0];
-            }
-
-            TreeNode& root = EnsureFieldNode(roots, rootLabel, rootPath);
-            if (segs.size() <= restStart)
-            {
-                root.channels.push_back(id);
-                continue;
-            }
-            TreeNode* node = &root;
-            std::string path = rootPath;
-            for (size_t i = restStart; i + 1 < segs.size(); ++i)
-            {
-                path += "/" + segs[i];
-                std::string label = segs[i];
-                if (!categoryFirst && i == 1 && IsFieldCategory(segs[i]))
-                    label = FieldCategoryName(segs[i]);
-                node = &EnsureFieldNode(node->children, label, path);
-            }
-            node->channels.push_back(id);
-        }
-        return roots;
+            if (MatchesFilter(kv.first))
+                ids.push_back(kv.first);
+        return rui::BuildChannelTree(
+            ids,
+            [](const std::string& cat) { return cat == "protocol" || cat == "graph"; },
+            [](const std::string& cat) { return cat == "protocol" ? std::string("Protocol") : std::string("Logic"); },
+            false);
     }
 
+    // 递归统计通道子树内的字段总数与处于预览订阅状态的字段数
     void CountFieldSubtree(const TreeNode& node, int& total, int& subscribed)
     {
         for (const auto& id : node.channels)
@@ -643,6 +511,7 @@ namespace
         for (const auto& kv : node.children)
             CountFieldSubtree(kv.second, total, subscribed);
     }
+    // 递归为通道子树下的所有字段批量开启或关闭预览订阅
     void SetFieldSubtreePreview(const TreeNode& node, bool on)
     {
         for (const auto& id : node.channels)
@@ -651,19 +520,24 @@ namespace
             SetFieldSubtreePreview(kv.second, on);
     }
 
+    // ----------------------------------------------------------------------------
+    // 通道字段行 UI 渲染
+    // ----------------------------------------------------------------------------
+    // 渲染通道树单行控件，集成预览开关、拖拽绑定、右键菜单与实时数值
     void DrawFieldRow(const std::string& id)
     {
         const auto it = g_Chans.find(id);
         if (it == g_Chans.end())
             return;
         const Chan& ch = it->second;
+        // 以完整通道 ID 压入 ImGui ID 栈，防止同名叶节点产生控件冲突
         ImGui::PushID(id.c_str());
         const bool sub = IsPreviewSubscribed(id);
         const bool bound = IsBoundTo(id);
         const Icon si = bound ? IC_BOX_ON : (sub ? IC_MINUS : IC_PLUS);
         if (IconButton("##sub", si,
-            bound ? "已绑定到映射；点击加入 / 移出预览"
-                  : (sub ? "取消预览订阅（100 ms）" : "订阅该字段用于预览（100 ms）"),
+            bound ? "Bound to mapping; click to toggle preview"
+                  : (sub ? "Unsubscribe preview (100 ms)" : "Subscribe field for preview (100 ms)"),
             false, 18.0f))
             SubscribePreview(id, !sub);
         ImGui::SameLine();
@@ -672,7 +546,8 @@ namespace
         const float leafW = std::max(70.0f, right - ImGui::GetCursorPosX());
         ImGui::Selectable(LeafOf(id).c_str(), false, ImGuiSelectableFlags_None, ImVec2(leafW, 0));
         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("%s\n拖动到中间参数位，或右键绑定", id.c_str());
+            ImGui::SetTooltip("%s\nDrag to a mapping slot, or right-click to bind", id.c_str());
+        // 发布 RUI_CHANNEL 载荷拖拽源，支持拖放绑定到映射槽位
         if (ImGui::BeginDragDropSource())
         {
             ImGui::SetDragDropPayload("RUI_CHANNEL", id.c_str(), id.size() + 1);
@@ -682,16 +557,16 @@ namespace
         if (ImGui::BeginPopupContextItem("##ctx"))
         {
             if (ch.has)
-                ImGui::TextDisabled("当前值 %.4f", ch.value);
+                ImGui::TextDisabled("Current %.4f", ch.value);
             ImGui::Separator();
-            if (ImGui::MenuItem(sub ? "取消订阅" : "订阅该字段"))
+            if (ImGui::MenuItem(sub ? "Unsubscribe" : "Subscribe Field"))
                 SubscribePreview(id, !sub);
             ImGui::Separator();
             for (int r = 0; r < R_COUNT; ++r)
-                if (ImGui::MenuItem((std::string("绑定到: ") + kRole[r].label).c_str()))
+                if (ImGui::MenuItem((std::string("Bind to: ") + kRole[r].label).c_str()))
                     Bind(r, id);
             ImGui::Separator();
-            if (ImGui::MenuItem("全部解绑"))
+            if (ImGui::MenuItem("Unbind All"))
                 for (int r = 0; r < R_COUNT; ++r) Unbind(r);
             ImGui::EndPopup();
         }
@@ -699,10 +574,11 @@ namespace
         if (ch.has)
             ImGui::Text("%.3f", ch.value);
         else
-            ImGui::TextDisabled(sub ? "等待" : "—");
+            ImGui::TextDisabled(sub ? "Waiting" : "-");
         ImGui::PopID();
     }
 
+    // 递归绘制字段树节点及子树批量预览切换按钮
     void DrawFieldTreeNode(const TreeNode& node, int depth)
     {
         int total = 0, subscribed = 0;
@@ -711,11 +587,12 @@ namespace
             : (subscribed > 0 ? IC_BOX_PART : IC_BOX);
         ImGui::PushID(node.path.c_str());
         std::string tip = node.path + "\n" + std::to_string(subscribed) + "/" +
-            std::to_string(total) + " 已预览\n点击整组预览订阅 / 取消";
+            std::to_string(total) + " previewing\nClick to toggle group preview";
         if (IconButton("##gsub", gi, tip.c_str(), false, 18.0f))
             SetFieldSubtreePreview(node, subscribed < total);
         ImGui::SameLine();
 
+        // 存在过滤词时强制展开节点，否则沿用 g_Open 或首层默认展开
         bool open = g_Filter[0] != 0;
         if (!open)
         {
@@ -738,11 +615,12 @@ namespace
         ImGui::PopID();
     }
 
+    // 绘制通道浏览器面板，提供过滤、全量预览订阅与树状浏览
     void DrawChannelBrowser()
     {
         ImGui::Separator();
         ImGui::SetNextItemWidth(-1);
-        ImGui::InputTextWithHint("##filter", "搜索字段 / 帧名…", g_Filter, sizeof(g_Filter));
+        ImGui::InputTextWithHint("##filter", "Search fields / frames...", g_Filter, sizeof(g_Filter));
         ImGui::Checkbox("Protocol", &g_ShowProto);
         ImGui::SameLine();
         ImGui::Checkbox("Logic", &g_ShowLogic);
@@ -757,40 +635,40 @@ namespace
                 ++previewSubscribed;
         }
         bool allSubscribed = totalSelectable > 0 && previewSubscribed == totalSelectable;
-        if (ImGui::Checkbox("全部订阅", &allSubscribed))
+        if (ImGui::Checkbox("Subscribe All", &allSubscribed))
         {
             if (allSubscribed) StartPreview();
             else StopPreview();
         }
         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("订阅全部 Protocol / Logic 字段用于预览；\n再点一次取消全部预览订阅");
+            ImGui::SetTooltip("Subscribe all Protocol / Logic fields for preview;\nclick again to unsubscribe all");
         ImGui::SameLine();
-        ImGui::TextDisabled("%d/%d 已订阅", previewSubscribed, totalSelectable);
+        ImGui::TextDisabled("%d/%d subscribed", previewSubscribed, totalSelectable);
         ImGui::Spacing();
 
         ImGui::BeginChild("##chanlist", ImVec2(0, 0), false);
         auto roots = BuildFieldTree();
         if (roots.empty())
-            ImGui::TextDisabled(g_Filter[0] ? "没有匹配的字段" : "暂无可选字段");
+            ImGui::TextDisabled(g_Filter[0] ? "No matching fields" : "No available fields");
         else
             for (const auto& kv : roots)
                 DrawFieldTreeNode(kv.second, 0);
         ImGui::EndChild();
     }
 
-    // ---- 中栏：字段映射 ----------------------------------------------------
+    // 绘制角色字段映射面板，管理拖拽绑定、实时数值与刷新率展示
     void DrawMapping()
     {
         ImGui::Separator();
-        if (IconButton("##unbindall", IC_TRASH, "全部解绑"))
+        if (IconButton("##unbindall", IC_TRASH, "Unbind All"))
         {
             for (int r = 0; r < R_COUNT; ++r) Unbind(r);
-            SetStatus("映射已清空");
+            SetStatus("Mapping cleared");
         }
         ImGui::SameLine(0, 4);
-        if (IconButton("##save", IC_SAVE, "保存映射")) SaveMap();
+        if (IconButton("##save", IC_SAVE, "Save Mapping")) SaveMap();
         ImGui::SameLine(0, 4);
-        if (IconButton("##load", IC_FOLDER, "读取映射")) LoadMap();
+        if (IconButton("##load", IC_FOLDER, "Load Mapping")) LoadMap();
         if (g_Status[0]) ImGui::TextDisabled("%s", g_Status);
         ImGui::Spacing();
 
@@ -803,9 +681,9 @@ namespace
             ImGui::TextDisabled("%s  (%d/%d)", kCatName[c], bound, kCatEnd[c] - kCatBegin[c]);
             if (ImGui::BeginTable("##roles", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV))
             {
-                ImGui::TableSetupColumn("参数", ImGuiTableColumnFlags_WidthFixed, 104.0f);
-                ImGui::TableSetupColumn("绑定字段", ImGuiTableColumnFlags_WidthStretch);
-                ImGui::TableSetupColumn("值", ImGuiTableColumnFlags_WidthFixed, 98.0f);
+                ImGui::TableSetupColumn("Parameter", ImGuiTableColumnFlags_WidthFixed, 104.0f);
+                ImGui::TableSetupColumn("Bound Field", ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed, 98.0f);
                 ImGui::TableSetupColumn("Hz", ImGuiTableColumnFlags_WidthFixed, 44.0f);
                 ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 22.0f);
                 for (int r = kCatBegin[c]; r < kCatEnd[c]; ++r)
@@ -816,7 +694,8 @@ namespace
                     ImGui::TableNextColumn();
                     ImGui::PushID(r);
                     const bool bound = !g_Bind[r].empty();
-                    const std::string shown = bound ? g_Bind[r] : std::string("拖入字段…");
+                    const std::string shown = bound ? g_Bind[r] : std::string("Drop field here...");
+                    // 空 Selectable 占位以提供 RUI_CHANNEL 拖拽投放热区
                     if (ImGui::Selectable(shown.c_str(), false, ImGuiSelectableFlags_None, ImVec2(0, 20)))
                     {
                     }
@@ -827,7 +706,7 @@ namespace
                         ImGui::EndDragDropTarget();
                     }
                     if (ImGui::IsItemHovered() && bound)
-                        ImGui::SetTooltip("点击右侧 × 解绑；可从左侧把字段拖到这一行");
+                        ImGui::SetTooltip("Click x on the right to unbind; drag a field from the left onto this row");
                     ImGui::TableNextColumn();
                     if (g_HasVal[r])
                     {
@@ -849,24 +728,28 @@ namespace
         }
     }
 
-    // ---- 右栏：3D 可视化（im3d，唯一一张图） --------------------------------
+    // ----------------------------------------------------------------------------
+    // 3D 轨迹数据与视角渲染状态
+    // ----------------------------------------------------------------------------
+    // 单次采样生成的轨迹点，记录时间、位姿、线速度与角速度
     struct TrajPoint
     {
-        double t = 0.0;        // 本机时间（s）
-        double stamp = 0.0;    // INS 时间戳（ms）
+        double t = 0.0;
+        double stamp = 0.0;
         float  pos[3] = {};
         float  quat[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
         float  vel[3] = {};
         float  ang[3] = {};
     };
     std::vector<TrajPoint> g_Traj;
-    float g_VelMax = 0.1f;   // 轨迹速度上界（配色用，只增不减，清空时复位）
+    float g_VelMax = 0.1f;
 
-    float g_CamYaw = -42.0f;    // 度
-    float g_CamPitch = 26.0f;   // 度
-    float g_CamDist = 3.0f;     // 米
+    float g_CamYaw = -42.0f;
+    float g_CamPitch = 26.0f;
+    float g_CamDist = 3.0f;
     bool  g_CamInit = false;
 
+    // 3D 视口相机正交基、透视投影参数与 ImGui 绘制列表上下文
     struct Scene3D
     {
         float eye[3] = {};
@@ -881,6 +764,9 @@ namespace
     };
     Scene3D g_3d;
 
+    // ----------------------------------------------------------------------------
+    // 三维向量运算与相机投影
+    // ----------------------------------------------------------------------------
     inline float VDot(const float a[3], const float b[3]) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
     inline void VCross(const float a[3], const float b[3], float o[3])
     {
@@ -894,6 +780,7 @@ namespace
         if (l > 1e-9f) { v[0] /= l; v[1] /= l; v[2] /= l; }
     }
 
+    // 根据偏航角、俯仰角和视距构建以目标点为中心的正交相机坐标系
     void BuildCamera(const float target[3])
     {
         const float yaw = g_CamYaw * 0.017453292f;
@@ -905,15 +792,17 @@ namespace
         float f[3] = { target[0] - g_3d.eye[0], target[1] - g_3d.eye[1], target[2] - g_3d.eye[2] };
         VNorm(f);
         for (int k = 0; k < 3; ++k) g_3d.fwd[k] = f[k];
+        // 以世界 Z 轴为上方向叉乘求取右向量并重算相机上向量
         const float wup[3] = { 0.0f, 0.0f, 1.0f };
         VCross(g_3d.fwd, wup, g_3d.right);
         VNorm(g_3d.right);
         VCross(g_3d.right, g_3d.fwd, g_3d.up);
         VNorm(g_3d.up);
-        g_3d.tanHalf = 0.4663f;                       // fovY ≈ 50°
+        g_3d.tanHalf = 0.4663f;
         g_3d.aspect = g_3d.vpSize.y > 1.0f ? g_3d.vpSize.x / g_3d.vpSize.y : 1.0f;
     }
 
+    // 将世界空间三维点投影转换至相机局部坐标系
     inline void ToView(const float p[3], float v[3])
     {
         const float d[3] = { p[0] - g_3d.eye[0], p[1] - g_3d.eye[1], p[2] - g_3d.eye[2] };
@@ -922,6 +811,7 @@ namespace
         v[2] = VDot(d, g_3d.fwd);
     }
 
+    // 按透视参数将相机坐标映射为视口屏幕坐标，过近点直接剔除
     inline bool ViewToScreen(const float v[3], ImVec2& s)
     {
         if (v[2] < 0.05f) return false;
@@ -932,6 +822,7 @@ namespace
         return true;
     }
 
+    // 将世界三维点投影至屏幕坐标并可选输出相机前方深度
     bool ProjectPoint(const float p[3], ImVec2& s, float* depth = nullptr)
     {
         float v[3];
@@ -941,6 +832,10 @@ namespace
         return true;
     }
 
+    // ----------------------------------------------------------------------------
+    // Im3d 图元光栅化桥接
+    // ----------------------------------------------------------------------------
+    // 将 Im3d 的 RGBA 打包色值转换为 ImGui 的 ABGR 字节序色值
     ImU32 ToImColor(Im3d::Color c)
     {
         const ImU32 v = (ImU32)c;
@@ -948,7 +843,7 @@ namespace
         return (a << 24) | (b << 16) | (g << 8) | r;
     }
 
-    // im3d 输出（世界坐标顶点）→ ImDrawList，线段按近平面裁剪
+    // 将 Im3d 线段、三角面和点图元裁剪投影并写入 ImGui 绘制列表
     void RenderIm3dDrawList(const Im3d::DrawList& dl)
     {
         if (!g_3d.dl) return;
@@ -966,6 +861,7 @@ namespace
                 ToView(a, va);
                 ToView(b, vb);
                 if (va[2] < nearZ && vb[2] < nearZ) continue;
+                // 线段单端位于近裁剪面后方时按深度比例线性插值截断至 nearZ
                 if (va[2] < nearZ)
                 {
                     const float t = (nearZ - va[2]) / (vb[2] - va[2]);
@@ -992,6 +888,7 @@ namespace
                 float c[3] = { vs[i + 2].m_positionSize.x, vs[i + 2].m_positionSize.y, vs[i + 2].m_positionSize.z };
                 float va[3], vb[3], vc[3];
                 ToView(a, va); ToView(b, vb); ToView(c, vc);
+                // 三角形任一顶点低于近裁剪面深度时整片丢弃不做剖分
                 if (va[2] < nearZ || vb[2] < nearZ || vc[2] < nearZ) continue;
                 ImVec2 sa, sb, sc;
                 if (!ViewToScreen(va, sa) || !ViewToScreen(vb, sb) || !ViewToScreen(vc, sc)) continue;
@@ -1012,12 +909,16 @@ namespace
         }
     }
 
+    // ----------------------------------------------------------------------------
+    // 轨迹采样与速度着色辅助
+    // ----------------------------------------------------------------------------
+    // 按 0.1s 间隔节流采样当前绑定位置姿态，维护速度峰值与队列长度
     void SampleTrajectory()
     {
         if (g_Paused) return;
         static double last = 0.0;
         const double now = ImGui::GetTime();
-        if (now - last < 0.1) return;   // 10 Hz
+        if (now - last < 0.1) return;
         if (!g_HasVal[R_X] || !g_HasVal[R_Y] || !g_HasVal[R_Z]) return;
         TrajPoint p;
         p.t = now;
@@ -1032,10 +933,12 @@ namespace
         g_Traj.push_back(p);
         const float vsp = std::sqrt(p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] + p.vel[2] * p.vel[2]);
         if (vsp > g_VelMax) g_VelMax = vsp;
+        // 轨迹点数超出 6000 上限时批量移除最旧 1000 点防止无限增长
         if (g_Traj.size() > 6000) g_Traj.erase(g_Traj.begin(), g_Traj.begin() + 1000);
         last = now;
     }
 
+    // 使用四元数虚部叉积优化公式将三维向量 v 按姿态 q 旋转
     void RotateByQuat(const float q[4], const float v[3], float o[3])
     {
         const float w = q[0], x = q[1], y = q[2], z = q[3];
@@ -1047,7 +950,7 @@ namespace
         o[2] = v[2] + w * tz + (x * ty - y * tx);
     }
 
-    // 速度配色：蓝（慢）→ 青 → 绿 → 黄 → 红（快）
+    // 按历史最大速度归一化后经 HSV 转 RGB 生成蓝至红热力色
     Im3d::Color SpeedColor(float v)
     {
         float t = g_VelMax > 1e-6f ? v / g_VelMax : 0.0f;
@@ -1071,6 +974,10 @@ namespace
         return Im3d::Color(r + m, g + m, b + m, 1.0f);
     }
 
+    // ----------------------------------------------------------------------------
+    // 3D 轨迹视口交互与渲染
+    // ----------------------------------------------------------------------------
+    // 绘制交互式 3D 轨迹视口，处理轨道相机操控、网格与轨迹提交
     void Draw3DView()
     {
         const ImVec2 avail = ImGui::GetContentRegionAvail();
@@ -1079,6 +986,7 @@ namespace
         const ImVec2 vpMin = ImGui::GetCursorScreenPos();
         const ImVec2 vpMax = ImVec2(vpMin.x + w, vpMin.y + h);
 
+        // 使用覆盖视口的 InvisibleButton 捕获拖拽旋转、滚轮缩放与右键复位
         ImGui::InvisibleButton("##view3d", ImVec2(w, h),
             ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
         ImGuiIO& io = ImGui::GetIO();
@@ -1095,8 +1003,6 @@ namespace
             g_CamYaw = -42.0f; g_CamPitch = 26.0f; g_CamInit = false;
         }
 
-        // 自动适配轨迹的长方体包围盒（AABB）：三个方向各自按数据范围 + 10% 边距，
-        // 每个方向最小 0.6 m；没有数据时是一个 2×2×2 的参考盒。
         float mn[3] = { 1e9f, 1e9f, 1e9f }, mx[3] = { -1e9f, -1e9f, -1e9f };
         for (const auto& p : g_Traj)
             for (int k = 0; k < 3; ++k)
@@ -1105,6 +1011,7 @@ namespace
                 mx[k] = std::max(mx[k], p.pos[k]);
             }
         float bmin[3], bmax[3];
+        // 按轨迹极值外扩 10% 并保底 0.6 边长防止静止时包围盒退化
         if (!g_Traj.empty())
         {
             for (int k = 0; k < 3; ++k)
@@ -1141,8 +1048,10 @@ namespace
         g_3d.dl = dl;
         dl->AddRectFilled(vpMin, vpMax, IM_COL32(10, 13, 18, 255));
         BuildCamera(center);
+        // 压入视口裁剪矩形约束投影图元不溢出 3D 面板边界
         dl->PushClipRect(vpMin, vpMax, true);
 
+        // 同步相机视点与投影参数至 Im3d::AppData 并开启本帧录制
         Im3d::AppData& ad = Im3d::GetAppData();
         ad.m_viewportSize = Im3d::Vec2(w, h);
         ad.m_viewOrigin = Im3d::Vec3(g_3d.eye[0], g_3d.eye[1], g_3d.eye[2]);
@@ -1153,12 +1062,10 @@ namespace
 
         Im3d::NewFrame();
 
-        // 长方体线框
         Im3d::SetSize(1.4f);
         Im3d::SetColor(0.38f, 0.48f, 0.62f, 1.0f);
         Im3d::DrawAlignedBox(Im3d::Vec3(bmin[0], bmin[1], bmin[2]), Im3d::Vec3(bmax[0], bmax[1], bmax[2]));
 
-        // 底面网格：按长宽比例分格（每格约 1/10 最大边）
         const Im3d::Color gridCol(0x232c39ff);
         const float step = maxDim / 10.0f;
         const int nx = std::max(2, std::min(20, (int)std::lround(size[0] / step)));
@@ -1174,14 +1081,12 @@ namespace
             Im3d::DrawLine(Im3d::Vec3(bmin[0], y, bmin[2]), Im3d::Vec3(bmax[0], y, bmin[2]), 1.0f, gridCol);
         }
 
-        // 世界坐标轴（放在长方体最小角）
         const float axisLen = maxDim * 0.25f;
         Im3d::SetSize(2.0f);
         Im3d::DrawLine(Im3d::Vec3(bmin[0], bmin[1], bmin[2]), Im3d::Vec3(bmin[0] + axisLen, bmin[1], bmin[2]), 2.0f, Im3d::Color(0.95f, 0.35f, 0.35f, 1.0f));
         Im3d::DrawLine(Im3d::Vec3(bmin[0], bmin[1], bmin[2]), Im3d::Vec3(bmin[0], bmin[1] + axisLen, bmin[2]), 2.0f, Im3d::Color(0.40f, 0.85f, 0.45f, 1.0f));
         Im3d::DrawLine(Im3d::Vec3(bmin[0], bmin[1], bmin[2]), Im3d::Vec3(bmin[0], bmin[1], bmin[2] + axisLen), 2.0f, Im3d::Color(0.40f, 0.60f, 1.00f, 1.0f));
 
-        // 轨迹（颜色 = 速度）
         const int tn = (int)g_Traj.size();
         if (tn > 1)
         {
@@ -1197,6 +1102,7 @@ namespace
         }
         if (tn > 0)
         {
+            // 抽样至多约 200 个轨迹节点绘制散点并额外高亮绿色起点
             const int step = std::max(1, tn / 200);
             for (int i = 0; i < tn; i += step)
             {
@@ -1208,12 +1114,12 @@ namespace
                 Im3d::Color(0.45f, 0.95f, 0.50f, 1.0f));
         }
 
-        // 移动物体：六面不同颜色的立方体（按 INS 位置/四元数位姿摆放）
+        // 绘制当前位姿立方体，按视图深度降序排序六个面实现画家算法遮挡
         if (tn > 0)
         {
             const float p[3] = { (float)RoleOr(R_X), (float)RoleOr(R_Y), (float)RoleOr(R_Z) };
             const float q[4] = { (float)RoleOr(R_QW, 1.0f), (float)RoleOr(R_QX), (float)RoleOr(R_QY), (float)RoleOr(R_QZ) };
-            const float h = 0.20f;   // 0.4 m 立方体
+            const float h = 0.20f;
             const float corners[8][3] = {
                 { -h, -h, -h }, {  h, -h, -h }, {  h,  h, -h }, { -h,  h, -h },
                 { -h, -h,  h }, {  h, -h,  h }, {  h,  h,  h }, { -h,  h,  h } };
@@ -1226,13 +1132,12 @@ namespace
             }
             struct Face { int a, b, c, d; Im3d::Color col; };
             const Face faces[6] = {
-                { 4, 5, 6, 7, Im3d::Color(0.26f, 0.56f, 0.95f, 1.0f) },  // +Z 顶：蓝
-                { 0, 1, 2, 3, Im3d::Color(0.14f, 0.26f, 0.48f, 1.0f) },  // -Z 底：深蓝
-                { 1, 2, 6, 5, Im3d::Color(0.95f, 0.28f, 0.24f, 1.0f) },  // +X：红
-                { 0, 3, 7, 4, Im3d::Color(0.48f, 0.13f, 0.11f, 1.0f) },  // -X：深红
-                { 3, 2, 6, 7, Im3d::Color(0.28f, 0.85f, 0.36f, 1.0f) },  // +Y 机头：绿
-                { 0, 1, 5, 4, Im3d::Color(0.10f, 0.42f, 0.16f, 1.0f) } };// -Y：深绿
-            // 按深度排序（远的先画），避免面互相覆盖
+                { 4, 5, 6, 7, Im3d::Color(0.26f, 0.56f, 0.95f, 1.0f) },
+                { 0, 1, 2, 3, Im3d::Color(0.14f, 0.26f, 0.48f, 1.0f) },
+                { 1, 2, 6, 5, Im3d::Color(0.95f, 0.28f, 0.24f, 1.0f) },
+                { 0, 3, 7, 4, Im3d::Color(0.48f, 0.13f, 0.11f, 1.0f) },
+                { 3, 2, 6, 7, Im3d::Color(0.28f, 0.85f, 0.36f, 1.0f) },
+                { 0, 1, 5, 4, Im3d::Color(0.10f, 0.42f, 0.16f, 1.0f) } };
             float fdepth[6] = {};
             int order[6] = { 0, 1, 2, 3, 4, 5 };
             for (int f = 0; f < 6; ++f)
@@ -1258,7 +1163,6 @@ namespace
                     Im3d::Vec3(wc[f.c][0], wc[f.c][1], wc[f.c][2]),
                     Im3d::Vec3(wc[f.d][0], wc[f.d][1], wc[f.d][2]));
             }
-            // 白色细边，勾出立方体轮廓
             static const int edges[12][2] = {
                 { 0,1 },{ 1,2 },{ 2,3 },{ 3,0 },{ 4,5 },{ 5,6 },{ 6,7 },{ 7,4 },
                 { 0,4 },{ 1,5 },{ 2,6 },{ 3,7 } };
@@ -1268,13 +1172,14 @@ namespace
                     Im3d::Vec3(wc[e[1]][0], wc[e[1]][1], wc[e[1]][2]), 1.4f, Im3d::Color(0.92f, 0.95f, 1.0f, 1.0f));
         }
 
+        // 结束 Im3d 帧构建并逐个提交生成的 3D 绘制列表
         Im3d::EndFrame();
         const Im3d::DrawList* lists = Im3d::GetDrawLists();
         const Im3d::U32 listCount = Im3d::GetDrawListCount();
         for (Im3d::U32 i = 0; i < listCount; ++i)
             RenderIm3dDrawList(lists[i]);
 
-        // 速度色标（右上角）
+        // 在视口右侧绘制速度颜色映射图例条及极值刻度标签
         {
             const float bw = 14.0f, bh = 140.0f;
             const ImVec2 p0(vpMax.x - 92.0f, vpMin.y + 28.0f);
@@ -1291,10 +1196,10 @@ namespace
             std::snprintf(buf, sizeof(buf), "%.2f", g_VelMax);
             dl->AddText(ImVec2(p0.x + bw + 6, p0.y - 4), IM_COL32(220, 225, 235, 230), buf);
             dl->AddText(ImVec2(p0.x + bw + 6, p0.y + bh - 12), IM_COL32(220, 225, 235, 230), "0.00 m/s");
-            dl->AddText(ImVec2(p0.x - 4, p0.y - 20), IM_COL32(200, 210, 220, 230), "速度");
+            dl->AddText(ImVec2(p0.x - 4, p0.y - 20), IM_COL32(200, 210, 220, 230), "Speed");
         }
 
-        // 鼠标悬浮轨迹点 → 显示该点信息
+        // 在 12 像素屏幕半径内拾取最近轨迹点用于高亮与悬停详情展示
         int hoverIdx = -1;
         if (hovered)
         {
@@ -1319,35 +1224,40 @@ namespace
             }
             const TrajPoint& p = g_Traj[hoverIdx];
             const float qw = p.quat[0], qx = p.quat[1], qy = p.quat[2], qz = p.quat[3];
+            // 将四元数转换为欧拉角并对 asin 输入限幅以防浮点误差产生 NaN
             const float roll = std::atan2(2.0f * (qw * qx + qy * qz), 1.0f - 2.0f * (qx * qx + qy * qy)) * 57.29578f;
             const float pitch = std::asin(std::max(-1.0f, std::min(1.0f, 2.0f * (qw * qy - qz * qx)))) * 57.29578f;
             const float yaw = std::atan2(2.0f * (qw * qz + qx * qy), 1.0f - 2.0f * (qy * qy + qz * qz)) * 57.29578f;
             ImGui::BeginTooltip();
-            ImGui::Text("轨迹点 #%d  (%.2f s)", hoverIdx, (float)(p.t - g_Traj[0].t));
-            ImGui::Text("时间戳 %.0f ms", p.stamp);
+            ImGui::Text("Point #%d  (%.2f s)", hoverIdx, (float)(p.t - g_Traj[0].t));
+            ImGui::Text("Timestamp %.0f ms", p.stamp);
             ImGui::Separator();
-            ImGui::Text("位置   %8.3f  %8.3f  %8.3f  m", p.pos[0], p.pos[1], p.pos[2]);
-            ImGui::Text("姿态   R %7.2f  P %7.2f  Y %7.2f  deg", roll, pitch, yaw);
-            ImGui::Text("速度   %8.3f  %8.3f  %8.3f  m/s", p.vel[0], p.vel[1], p.vel[2]);
+            ImGui::Text("Pos    %8.3f  %8.3f  %8.3f  m", p.pos[0], p.pos[1], p.pos[2]);
+            ImGui::Text("Att    R %7.2f  P %7.2f  Y %7.2f  deg", roll, pitch, yaw);
+            ImGui::Text("Vel    %8.3f  %8.3f  %8.3f  m/s", p.vel[0], p.vel[1], p.vel[2]);
             const float spd = std::sqrt(p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] + p.vel[2] * p.vel[2]);
-            ImGui::Text("速度 |v|   %6.3f  m/s", spd);
-            ImGui::Text("角速度 %8.3f  %8.3f  %8.3f  rad/s", p.ang[0], p.ang[1], p.ang[2]);
+            ImGui::Text("Speed  |v| %6.3f  m/s", spd);
+            ImGui::Text("AngVel %8.3f  %8.3f  %8.3f  rad/s", p.ang[0], p.ang[1], p.ang[2]);
             ImGui::TextDisabled("q = %.4f %.4f %.4f %.4f", p.quat[0], p.quat[1], p.quat[2], p.quat[3]);
             ImGui::EndTooltip();
         }
 
         dl->PopClipRect();
 
-        // 操作提示
         ImGui::SetCursorScreenPos(ImVec2(vpMin.x + 8.0f, vpMin.y + 8.0f));
-        ImGui::TextDisabled("左键拖拽旋转 · 滚轮缩放 · 右键双击复位视图");
+        ImGui::TextDisabled("Left-drag rotate · Scroll zoom · Right double-click reset view");
         ImGui::SetCursorScreenPos(ImVec2(vpMin.x, vpMax.y));
         if (!g_Traj.empty())
-            ImGui::TextDisabled("范围 %.2f × %.2f × %.2f m · 轨迹点 %d · 速度 0..%.2f m/s",
+            ImGui::TextDisabled("Bounds %.2f x %.2f x %.2f m · Points %d · Speed 0..%.2f m/s",
                 size[0], size[1], size[2], tn, g_VelMax);
         else
-            ImGui::TextDisabled("绑定 x / y / z 后记录轨迹；鼠标悬浮轨迹点可查看该点信息");
+            ImGui::TextDisabled("Bind x / y / z to record trajectory; hover points to inspect");
     }
+
+    // ----------------------------------------------------------------------------
+    // 主窗口渲染与布局
+    // ----------------------------------------------------------------------------
+    // 渲染 SLAM INS 主窗口，协调工具栏交互、字段映射面板及 3D 轨迹视图
     void DrawWindow(void*, int*)
     {
         const RuiHostApi* api = rui::Host();
@@ -1358,32 +1268,33 @@ namespace
         {
             sized = true;
             if (api->window_set_size)
-                api->window_set_size("SLAM 惯导", 1480.0f, 900.0f);
+                api->window_set_size("SLAM INS", 1480.0f, 900.0f);
         }
+        // 仅在窗口聚焦且未输入文本时响应空格键切换暂停状态
         if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
             !ImGui::GetIO().WantTextInput && ImGui::IsKeyPressed(ImGuiKey_Space, false))
             g_Paused = !g_Paused;
+        // 延迟至通道目录就绪后首次加载持久化的字段映射配置
         if (!g_MapLoaded && g_CatalogReady) { g_MapLoaded = true; LoadMap(); }
 
-        // 顶部工具条（VS Code 风格）
         int boundCount = 0;
         for (int r = 0; r < R_COUNT; ++r) if (!g_Bind[r].empty()) ++boundCount;
-        if (IconButton("##side", IC_FIELD, "显示 / 隐藏 字段与映射", g_SideOpen))
+        if (IconButton("##side", IC_FIELD, "Show / Hide Fields & Mapping", g_SideOpen))
             g_SideOpen = !g_SideOpen;
         ImGui::SameLine(0, 8);
         ImGui::TextColored(ui::Color::AccentV4(), "SLAM");
         ImGui::SameLine(0, 0);
-        ImGui::TextDisabled(" · 惯导");
+        ImGui::TextDisabled(" · INS");
         ImGui::SameLine(0, 14);
         ImGui::TextColored(boundCount > 0 ? ui::Color::SuccessV4() : ui::Color::TextMutedV4(),
-            "%s", boundCount > 0 ? "● 已映射" : "○ 未映射");
+            "%s", boundCount > 0 ? "Mapped" : "Unmapped");
         ImGui::SameLine(0, 12);
-        ImGui::TextDisabled("通道 %d · 绑定 %d/14", (int)g_Chans.size(), boundCount);
+        ImGui::TextDisabled("Channels %d · Bound %d/14", (int)g_Chans.size(), boundCount);
         ImGui::SameLine(0, 12);
-        if (IconButton("##pause", g_Paused ? IC_PLAY : IC_PAUSE, g_Paused ? "继续" : "暂停"))
+        if (IconButton("##pause", g_Paused ? IC_PLAY : IC_PAUSE, g_Paused ? "Resume" : "Pause"))
             g_Paused = !g_Paused;
         ImGui::SameLine(0, 2);
-        if (IconButton("##clear", IC_TRASH, "清空轨迹"))
+        if (IconButton("##clear", IC_TRASH, "Clear Trajectory"))
         {
             for (int r = 0; r < R_COUNT; ++r) { g_HX[r].clear(); g_HY[r].clear(); }
             g_Traj.clear();
@@ -1391,11 +1302,10 @@ namespace
         }
         ImGui::SameLine(0, 8);
         ImGui::TextColored(g_Paused ? ui::Color::WarningV4() : ui::Color::SuccessV4(),
-            "%s", g_Paused ? "已暂停" : "实时");
+            "%s", g_Paused ? "Paused" : "Live");
         ImGui::Separator();
 
         const float bodyH = ImGui::GetContentRegionAvail().y;
-        // 一层折叠：可用字段 + 字段映射合并成一个面板，整块收起/展开
         if (g_SideOpen)
         {
             ImGui::BeginChild("##sidepanel", ImVec2(760.0f, bodyH), true);
@@ -1415,9 +1325,13 @@ namespace
         Draw3DView();
         ImGui::EndChild();
     }
-} // namespace
+}
 
-RUI_PLUGIN_SETUP("SLAM 惯导",
+// ----------------------------------------------------------------------------
+// 插件生命周期与导出符号
+// ----------------------------------------------------------------------------
+// 插件初始化入口，订阅通道目录并向宿主注册 SLAM INS 窗口
+RUI_PLUGIN_SETUP("SLAM INS",
     "Robot-UI",
     "SLAM INS visualization with drag-and-drop protocol/logic field mapping",
     ROBOTUI_PLUGIN_HOST_VERSION)
@@ -1425,12 +1339,13 @@ RUI_PLUGIN_SETUP("SLAM 惯导",
     if (const RuiHostApi* api = rui::Host())
     {
         g_CatalogToken = rui::CatalogSubscribe(&OnCatalog, nullptr);
-        api->window_add("SLAM 惯导", &DrawWindow, nullptr);
+        api->window_add("SLAM INS", &DrawWindow, nullptr);
         RUI_LOG_INFO("SLAM INS plugin initialized");
     }
     else RUI_LOG_ERROR("HostApi not provided");
 }
 
+// 插件卸载入口，先停止预览再逐一退订通道与目录监听
 RUI_PLUGIN_SHUTDOWN_BEGIN()
 {
     StopPreview();

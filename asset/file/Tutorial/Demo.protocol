@@ -1,0 +1,26 @@
+comm:
+  link:
+    transport: udp
+    host: 127.0.0.1
+    remote_port: 2200
+    local_port: 0
+    send_freq_hz: 50
+    retry_count: 3
+    connect_retry: 3
+    send_retry: 1
+  serial:
+    com_port: ""
+    baud_rate: 115200
+    data_bits: 3
+    stop_bits: 0
+    parity: 0
+  send:
+    - name: Motion
+      dir: TX
+      enabled: true
+      big_endian: false
+      fields:
+        - {name: header, type: bytes, source: fixed, value: [250, 175], visible: false}
+        - {name: thrust, type: f32, source: writable, default: 0.0, unit: N, visible: true}
+        - {name: crc, type: u16, source: computed, compute: crc16, cover: payload, visible: false}
+  recv: []

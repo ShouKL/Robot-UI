@@ -1,26 +1,32 @@
-// ==========================================================================
-// PluginManager.cpp — 原生插件宿主实现
-// --------------------------------------------------------------------------
-// ABI 契约见同目录 plugin_api.h
-// 单插件加载在 Plugin.cpp（LoadLibrary + 版本闸门 + 注入）
-// ==========================================================================
-#include "PluginManager.h"
+// ============================================================================
+// File   : Robot-UI/src/plugin/PluginManager.cpp
+// Module : Plugin / Host
+// Brief  : 实现插件扫描加载、依赖排序、生命周期管理及宿主 C API 通道写入分发
+// Details:
+//   - 实现 ScanPlugins()、LoadPlugin() 与 UnloadModule()，按依赖顺序初始化插件
+//   - 在 OnUpdate() 与 OnUIRender() 中调度插件回调并驱动 ChannelHub::Dispatch()
+//   - 实现 ApiChannelWrite() 等回调，校验读写权限并协同 protocol_runtime::Manager 停用协议
+// ============================================================================
+#include "plugin/PluginManager.h"
+#include "platform/FileService.h"
 #include "Walnut/Image.h"
-// 插件能力标志（RUI_PLUGIN_FLAG_SAFE_UNLOAD 等）
 #include "..\..\..\plugins\sdk\rui_plugin.h"
-#include "..\core\Core.h"
-#include "..\runtime\RobotStateView.h"
-#include "../graph/LogicGraphEditor.h"
-#include "../graph/LogicGraph.h"
-#include "..\model\Input.h"
-#include "../runtime/InputRuntime.h"
-#include "../runtime/Driver.h"
-#include "../runtime/ChannelHub.h"
-#include "..\ui\Style.h"
+#include "core/Core.h"
+#include "core/StringUtil.h"
+#include "runtime/bus/RobotStateView.h"
+#include "ui/editors/LogicGraphCanvas.h"
+#include "model/LogicGraphModel.h"
+#include "model/InputModel.h"
+#include "runtime/input/InputRuntime.h"
+#include "runtime/comm/DriveRuntime.h"
+#include "runtime/bus/ChannelHub.h"
+#include "runtime/comm/ProtocolRuntime.h"
+#include "ui/common/Style.h"
+#include <fstream>
 #include "implot.h"
 #include "imgui_internal.h"
 #include "Walnut/Application.h"
-#include "..\core\Version.h"
+#include "core/Version.h"
 #include <GLFW/glfw3.h>
 #define GLFW_EXPOSE_NATIVE_WIN32
 #include "GLFW/glfw3native.h"
@@ -30,8 +36,11 @@
 #include <cstring>
 #include <filesystem>
 namespace fs = std::filesystem;
+
+// ----------------------------------------------------------------------------
+// 内部静态配置与工具函数
+// ----------------------------------------------------------------------------
 PluginManager* PluginManager::s_Instance = nullptr;
-// 当前构建配置名：plugins/<name>/<cfg>/ 里挑对应配置的插件
 constexpr const char* kHostConfigName =
 #if defined(WL_DEBUG)
 "Debug";
@@ -40,28 +49,15 @@ constexpr const char* kHostConfigName =
 #else
 "Release";
 #endif
-// ==========================================================================
-// 工具
-// ==========================================================================
 fs::path PluginManager::Utf8ToPath(const std::string& s)
 {
-    return fs::path(std::u8string(s.begin(), s.end()));
+    return rui::Utf8Path(s);
 }
 std::string PluginManager::PathToUtf8(const fs::path& path)
 {
-    const std::wstring wide = path.wstring();
-    if (wide.empty())
-        return {};
-    const int size = ::WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), (int)wide.size(),
-        nullptr, 0, nullptr, nullptr);
-    if (size <= 0)
-        return {};
-    std::string out((size_t)size, '\0');
-    ::WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), (int)wide.size(),
-        out.data(), size, nullptr, nullptr);
-    return out;
+    return rui::PathToUtf8(path);
 }
-// 扩展 ID 允许 "foo.bar@1" 形式；比较/注册时只取基础 ID，版本单独校验。
+// 截去扩展标识符中@之后的版本后缀以返回基础ID
 static std::string ExtensionBaseId(const std::string& id)
 {
     const size_t at = id.find('@');
@@ -73,6 +69,7 @@ static bool HasExtensionId(const std::vector<std::string>& list, const std::stri
     return std::any_of(list.begin(), list.end(),
         [&](const std::string& item) { return ExtensionBaseId(item) == base; });
 }
+// 按全通配、前缀通配或精确匹配规则校验通道ID
 static bool MatchChannelPattern(const std::string& pattern, const std::string& id)
 {
     if (pattern == "*")
@@ -81,6 +78,7 @@ static bool MatchChannelPattern(const std::string& pattern, const std::string& i
         return id.rfind(pattern.substr(0, pattern.size() - 1), 0) == 0;
     return pattern == id;
 }
+// 依据读写权限前缀与通道匹配规则判定插件是否拥有访问权
 static bool ChannelPermitted(const std::vector<std::string>& perms, bool write,
     const std::string& id)
 {
@@ -94,14 +92,17 @@ static bool ChannelPermitted(const std::vector<std::string>& perms, bool write,
     }
     return false;
 }
+// 线程局部采样缓冲区，用于维持C接口RuiSample指针生命周期
 struct SampleStorage
 {
     std::string id;
     std::vector<uint8_t> data;
 };
 static thread_local SampleStorage s_SampleStorage;
+// 将通道快照填充至RuiSample结构体并复用线程局部缓存
 static void FillRuiSample(const channels::Snapshot& snap, RuiSample& out)
 {
+    // 复用thread_local缓存保存字符串与字节数组，指针仅在下次调用前有效
     s_SampleStorage.id = snap.id;
     s_SampleStorage.data = snap.data;
     out.channel = s_SampleStorage.id.c_str();
@@ -111,6 +112,7 @@ static void FillRuiSample(const channels::Snapshot& snap, RuiSample& out)
     out.timestamp_ns = snap.timestampNs;
     out.data = s_SampleStorage.data.empty() ? nullptr : s_SampleStorage.data.data();
 }
+// 通过Win32 API获取当前可执行文件所在目录的宽字符路径
 static fs::path GetExeDirPath()
 {
     wchar_t buffer[MAX_PATH] = {};
@@ -125,24 +127,22 @@ static void LogPluginError(const std::string& name, const std::string& error)
 {
     WL_ERROR_TAG("PLUGIN", "{}: {}", name, error);
 }
-// ==========================================================================
-// 构造 / 析构
-// ==========================================================================
+
+// ----------------------------------------------------------------------------
+// 生命周期管理与宿主API绑定
+// ----------------------------------------------------------------------------
+// 定位默认插件目录并初始化RuiHostApi宿主函数表
 PluginManager::PluginManager()
 {
     s_Instance = this;
     const fs::path exeDir = GetExeDirPath();
-    // 插件可能位于三处，全部扫描（按优先级）：
-    //   1. bin/<cfg>/plugins          —— 插件工程的构建输出（exeDir/../plugins）
-    //   2. <exe>/plugins              —— 与可执行文件同目录（便携部署）
-    //   3. <repo>/plugins             —— 仓库根，便于手工放置
     std::error_code ec;
     m_ScanDirs = {
         fs::absolute(exeDir / ".." / "plugins"),
         fs::absolute(exeDir / "plugins"),
         fs::absolute(exeDir / ".." / ".." / ".." / "plugins"),
     };
-    // 主目录：第一个已存在且含 .ruiplug 的；否则第一个已存在的；否则新建第一个。
+    // 遍历候选目录并优先选用首个包含ruiplug文件的路径，否则回退首项
     fs::path dir;
     for (const auto& candidate : m_ScanDirs)
     {
@@ -155,7 +155,7 @@ PluginManager::PluginManager()
             if (ec)
                 break;
             if (entry.is_regular_file(ec) &&
-                entry.path().extension().string() == RUI_PLUGIN_FILE_EXTENSION)
+                FileService::PathToUtf8(entry.path().extension()) == RUI_PLUGIN_FILE_EXTENSION)
             {
                 dir = candidate;
                 break;
@@ -167,6 +167,7 @@ PluginManager::PluginManager()
     m_Dir = PathToUtf8(dir);
     m_DataDir = PathToUtf8(dir / "data");
     fs::create_directories(dir, ec);
+    // 填充C ABI版本与结构体尺寸后绑定所有宿主回调指针供插件初始化使用
     m_HostApi.abi_version = RUI_PLUGIN_API_VERSION;
     m_HostApi.struct_size = (uint32_t)sizeof(RuiHostApi);
     m_HostApi.host_version = ROBOTUI_VERSION;
@@ -219,28 +220,32 @@ PluginManager::PluginManager()
     m_HostApi.protocol_setting_set_int = &PluginManager::ApiProtocolSettingSetInt;
     m_HostApi.protocol_setting_set_bool = &PluginManager::ApiProtocolSettingSetBool;
 }
+// 析构时卸载全部已加载插件并清空全局单例指针
 PluginManager::~PluginManager()
 {
     UnloadAll();
     s_Instance = nullptr;
 }
-// ==========================================================================
-// 目录 / 生命周期
-// ==========================================================================
+// 切换插件目录并确保对应data子目录存在
 void PluginManager::SetPluginDirectory(const std::string& dir)
 {
     m_Dir = dir;
-    m_DataDir = (fs::path(dir) / "data").string();
+    const fs::path dataPath = Utf8ToPath(dir) / L"data";
     std::error_code ec;
-    fs::create_directories(fs::path(m_DataDir), ec);
+    fs::create_directories(dataPath, ec);
+    m_DataDir = PathToUtf8(dataPath);
 }
+
+// ----------------------------------------------------------------------------
+// 插件扫描加载与卸载
+// ----------------------------------------------------------------------------
+// 扫描候选目录、按扩展依赖顺序初始化插件并恢复翻译与窗口状态
 void PluginManager::ScanPlugins()
 {
+    // 重新扫描前先完全卸载旧插件并刷新ImPlot当前上下文指针
     UnloadAll();
-    // 插件初始化前刷新共享的 ImPlot 上下文
     m_HostApi.implot_context = (void*)ImPlot::GetCurrentContext();
     std::error_code ec;
-    // 诊断：把 exe 目录与每个候选目录的可见性写进日志（含 APP.log）
     WL_INFO_TAG("PLUGIN", "Exe dir: {}", PathToUtf8(GetExeDirPath()));
     for (const auto& candidate : m_ScanDirs)
     {
@@ -253,27 +258,24 @@ void PluginManager::ScanPlugins()
                 if (ec)
                     break;
                 if (entry.is_regular_file(ec) &&
-                    entry.path().extension().string() == RUI_PLUGIN_FILE_EXTENSION)
+                    FileService::PathToUtf8(entry.path().extension()) == RUI_PLUGIN_FILE_EXTENSION)
                     ++ruplugCount;
             }
         }
         WL_INFO_TAG("PLUGIN", "  candidate {} [{}] .ruiplug={}",
             PathToUtf8(candidate), exists ? "dir" : "missing", ruplugCount);
     }
-    // 依次扫描所有候选目录；同名插件只取优先级最高的那份
     std::vector<fs::path> files;
     std::set<std::string> seen;
-    // 插件的两种布局都支持：
-    //   plugins/<name>.ruiplug          平铺（旧）
-    //   plugins/<name>/<name>.ruiplug   每个插件一个文件夹（数据、说明都在里面）
+    // 按文件名stem去重并统一小写扩展名，防止不同目录重复加载同名插件
     auto collectPlugin = [&](const fs::path& file) {
-        std::string ext = file.extension().string();
+        std::string ext = FileService::PathToUtf8(file.extension());
         std::transform(ext.begin(), ext.end(), ext.begin(), ToLowerAscii);
         if (ext != RUI_PLUGIN_FILE_EXTENSION)
             return;
-        std::string stem = file.stem().string();
+        std::string stem = FileService::PathToUtf8(file.stem());
         if (!seen.insert(stem).second)
-            return;   // 同名插件已从更高优先级目录取过
+            return;
         files.push_back(file);
         };
     for (const auto& dir : m_ScanDirs)
@@ -291,7 +293,7 @@ void PluginManager::ScanPlugins()
             }
             if (!entry.is_directory(ec))
                 continue;
-            // 优先 plugins/<name>/<cfg>/<name>.ruiplug（Debug 与 Release 并存）
+            // 子目录优先匹配当前构建配置目录Debug/Dist/Release，未命中再扫描根目录
             bool foundForConfig = false;
             const fs::path cfgDir = entry.path() / kHostConfigName;
             if (fs::is_directory(cfgDir, ec))
@@ -301,7 +303,7 @@ void PluginManager::ScanPlugins()
                     if (ec) break;
                     if (!inner.is_regular_file(ec))
                         continue;
-                    std::string ext = inner.path().extension().string();
+                    std::string ext = FileService::PathToUtf8(inner.path().extension());
                     std::transform(ext.begin(), ext.end(), ext.begin(), ToLowerAscii);
                     if (ext != RUI_PLUGIN_FILE_EXTENSION)
                         continue;
@@ -309,7 +311,6 @@ void PluginManager::ScanPlugins()
                     foundForConfig = true;
                 }
             }
-            // 没有配置子目录时退回 plugins/<name>/<name>.ruiplug
             if (!foundForConfig)
             {
                 for (const auto& inner : fs::directory_iterator(entry.path(), ec))
@@ -332,14 +333,13 @@ void PluginManager::ScanPlugins()
     std::vector<Pending> pending;
     std::set<std::string> availableExtensions;
 
-    // 阶段 1：只 LoadSymbols / 读元数据，不执行 initializePlugin。
     for (const auto& file : files)
     {
         auto plugin = std::make_unique<Plugin>(file);
         if (!plugin->Load())
         {
             PluginInfo info;
-            info.name = file.stem().string();
+            info.name = FileService::PathToUtf8(file.stem());
             info.path = PathToUtf8(file);
             info.error = plugin->LastError();
             LogPluginError(info.name, info.error);
@@ -361,8 +361,7 @@ void PluginManager::ScanPlugins()
         pending.push_back(std::move(p));
     }
 
-    // 阶段 2：按 provides/requires 拓扑初始化。
-    // 依赖未满足的插件不初始化，避免“先加载的消费者看不到后加载的提供者”。
+    // 使用多轮迭代拓扑解析扩展依赖，仅当所需基础扩展全部就绪后才执行初始化
     bool progress = true;
     while (progress)
     {
@@ -386,6 +385,7 @@ void PluginManager::ScanPlugins()
             if (!ready)
                 continue;
 
+            // 在Initialize期间临时注入当前插件归属上下文，供宿主注册回调记录owner
             m_CurrentOwner = p.plugin->Name();
             m_CurrentOwnerPath = p.info.path;
             m_CurrentOwnerId = p.info.id;
@@ -414,6 +414,30 @@ void PluginManager::ScanPlugins()
             {
                 p.info.error = p.plugin->LastError();
                 LogPluginError(p.info.name, p.info.error);
+                // 初始化失败时按owner回滚该插件已注册的窗口、菜单、通道监听与翻译器
+                const std::string& failedName = p.info.name;
+                m_Windows.erase(std::remove_if(m_Windows.begin(), m_Windows.end(),
+                    [&](const WindowEntry& w) { return w.owner == failedName; }), m_Windows.end());
+                m_Ticks.erase(std::remove_if(m_Ticks.begin(), m_Ticks.end(),
+                    [&](const TickEntry& e) { return e.owner == failedName; }), m_Ticks.end());
+                m_Overlays.erase(std::remove_if(m_Overlays.begin(), m_Overlays.end(),
+                    [&](const OverlayEntry& e) { return e.owner == failedName; }), m_Overlays.end());
+                m_Menu.erase(std::remove_if(m_Menu.begin(), m_Menu.end(),
+                    [&](const MenuEntry& e) { return e.owner == failedName; }), m_Menu.end());
+                m_FileHandlers.erase(std::remove_if(m_FileHandlers.begin(), m_FileHandlers.end(),
+                    [&](const FileHandlerEntry& e) { return e.owner == failedName; }), m_FileHandlers.end());
+                m_Extensions.erase(std::remove_if(m_Extensions.begin(), m_Extensions.end(),
+                    [&](const ExtensionEntry& e) { return e.owner == failedName; }), m_Extensions.end());
+                m_ProtocolProviders.erase(std::remove_if(m_ProtocolProviders.begin(), m_ProtocolProviders.end(),
+                    [&](const ProtocolProviderEntry& e) { return e.owner == failedName; }), m_ProtocolProviders.end());
+                channels::ChannelHub::Get().RemoveListenersByOwner(p.info.id);
+                channels::ChannelHub::Get().RemoveListenersByOwner(failedName);
+                if (m_TranslatorOwner == failedName)
+                {
+                    m_TranslatorFn = nullptr;
+                    m_TranslatorOwner.clear();
+                    SetTranslator(nullptr);
+                }
             }
             p.done = true;
             progress = true;
@@ -433,7 +457,8 @@ void PluginManager::ScanPlugins()
             LogPluginError(p.info.name, p.info.error);
         }
         m_Entries.push_back(std::move(p.info));
-    }    // 已废弃的插件名从停用表里清掉，避免无限增长
+    }
+    // 清理禁用列表中已不存在于本次扫描结果的陈旧插件名
     for (auto it = m_Disabled.begin(); it != m_Disabled.end();)
     {
         const bool exists = std::any_of(m_Entries.begin(), m_Entries.end(),
@@ -443,25 +468,41 @@ void PluginManager::ScanPlugins()
     NotifyPluginsChanged();
     WL_INFO_TAG("PLUGIN", "Scan finished: {} file(s), {} initialized, {} menu item(s), {} window(s)",
         m_Entries.size(), initialized, m_Menu.size(), m_Windows.size());
-    // 语言包若在 .kernel 里被记成"停用"，启动时也要保持英文
     ApplyTranslatorState();
-    // 恢复上次打开的插件窗口
     LoadWindowState();
 }
+// 卸载现有全部插件后重新执行目录扫描与加载
 void PluginManager::RefreshPlugins()
 {
     UnloadAll();
     ScanPlugins();
 }
+// 释放插件申请的所有Walnut::Image纹理对象并清空映射表
 void PluginManager::ReleaseTextures()
 {
     for (auto& kv : m_Textures)
         delete static_cast<Walnut::Image*>(kv.second);
     m_Textures.clear();
 }
+// 按依赖逆序停止协议运行时、注销回调与资源后销毁插件实例
 void PluginManager::UnloadAll()
 {
-    // 先移除所有指向插件代码的回调，再 FreeLibrary，避免下一帧调用已卸载地址
+    // 先停止全部协议运行时并移除通道监听器，避免卸载插件后产生悬空回调
+    protocol_runtime::Manager::Get().StopAll();
+    for (const auto& p : m_Plugins)
+    {
+        if (!p)
+            continue;
+        channels::ChannelHub::Get().RemoveListenersByOwner(p->Id());
+        channels::ChannelHub::Get().RemoveListenersByOwner(p->Name());
+    }
+    for (const auto& e : m_Entries)
+    {
+        if (!e.id.empty())
+            channels::ChannelHub::Get().RemoveListenersByOwner(e.id);
+        if (!e.name.empty())
+            channels::ChannelHub::Get().RemoveListenersByOwner(e.name);
+    }
     m_Overlays.clear();
     m_FileHandlers.clear();
     m_DockRequests.clear();
@@ -471,72 +512,37 @@ void PluginManager::UnloadAll()
     m_ActiveProtocolDoc = nullptr;
     m_ActiveProtocolType.clear();
     m_ActiveProtocolPath.clear();
-    ReleaseTextures();
-    m_Plugins.clear();   // unique_ptr 析构 → shutdownPlugin + FreeLibrary
     m_Menu.clear();
     m_Windows.clear();
     m_Ticks.clear();
-    m_Entries.clear();
+    // 先清空全局翻译器回调再释放m_Plugins，防止插件卸载后残留悬空函数指针
     m_TranslatorFn = nullptr;
     m_TranslatorOwner.clear();
     SetTranslator(nullptr);
+    // 先销毁插件实例再调用ReleaseTextures，确保插件析构期间纹理句柄仍有效
+    m_Plugins.clear();
+    ReleaseTextures();
+    m_Entries.clear();
 }
+// 忽略单文件路径参数并触发全量插件刷新，返回是否存在有效插件条目
 bool PluginManager::LoadPlugin(const std::string& path)
 {
-    // 原生插件没有「按文件热加载」的安全语义（initializePlugin 不可重入），
-    // 这里退化为整目录重扫描。
     (void)path;
     RefreshPlugins();
     return !m_Entries.empty();
 }
-// 从磁盘加载单个插件文件并初始化；成功则进入 m_Plugins 与 m_Entries
-bool PluginManager::LoadPluginFile(const std::filesystem::path& file)
-{
-    auto plugin = std::make_unique<Plugin>(file);
-    if (!plugin->Load())
-    {
-        PluginInfo info;
-        info.name = file.stem().string();
-        info.path = PathToUtf8(file);
-        info.error = plugin->LastError();
-        LogPluginError(info.name, info.error);
-        m_Entries.push_back(std::move(info));
-        return false;
-    }
-    m_CurrentOwner = plugin->Name();
-    m_CurrentOwnerPath = PathToUtf8(file);
-    const bool ok = plugin->Initialize(ROBOTUI_VERSION, &m_HostApi, ImGui::GetCurrentContext());
-    m_CurrentOwner.clear();
-    m_CurrentOwnerPath.clear();
-    PluginInfo info;
-    info.name = plugin->Name();
-    info.author = plugin->Author();
-    info.description = plugin->Description();
-    info.compatibleVersion = plugin->CompatibleVersion();
-    info.apiVersion = plugin->ApiVersion();
-    info.channels = plugin->Channels();
-    info.path = PathToUtf8(file);
-    info.initialized = ok;
-    info.error = ok ? std::string() : plugin->LastError();
-    if (ok)
-    {
-        WL_INFO_TAG("PLUGIN", "Loaded plugin '{}' ({})", info.name, info.compatibleVersion);
-        m_Entries.push_back(std::move(info));
-        m_Plugins.push_back(std::move(plugin));
-        return true;
-    }
-    LogPluginError(info.name, info.error);
-    m_Entries.push_back(std::move(info));
-    return false;
-}
-// 真正卸载：清注册项 → shutdownPlugin → FreeLibrary
+
+// ----------------------------------------------------------------------------
+// 模块卸载与状态持久化
+// ----------------------------------------------------------------------------
+// 校验扩展依赖并停止关联协议后安全卸载指定插件模块
 bool PluginManager::UnloadModule(const std::string& name)
 {
     auto it = std::find_if(m_Plugins.begin(), m_Plugins.end(),
         [&](const auto& p) { return p && p->Name() == name; });
     if (it == m_Plugins.end())
         return false;
-    // 扩展提供者被依赖时不能先卸载：先停/卸载消费者
+    // 若仍有其他插件依赖该模块提供的扩展则拒绝卸载
     for (const auto& ext : m_Extensions)
     {
         if (ext.owner != name)
@@ -553,7 +559,14 @@ bool PluginManager::UnloadModule(const std::string& name)
             }
         }
     }
-    // 1) 先清掉宿主侧所有指向该插件的回调，避免卸载后悬空调用
+    // 先停止关联协议运行时实例再清理各注册表和监听器
+    std::vector<std::string> ownedProtoTypes;
+    for (const auto& pp : m_ProtocolProviders)
+        if (pp.owner == name)
+            ownedProtoTypes.push_back(pp.type);
+    for (const auto& pt : ownedProtoTypes)
+        protocol_runtime::Manager::Get().StopByType(pt);
+    const std::string pluginId = (*it)->Id();
     m_Windows.erase(std::remove_if(m_Windows.begin(), m_Windows.end(),
         [&](const WindowEntry& w) { return w.owner == name; }),
         m_Windows.end());
@@ -575,20 +588,18 @@ bool PluginManager::UnloadModule(const std::string& name)
     m_ProtocolProviders.erase(std::remove_if(m_ProtocolProviders.begin(), m_ProtocolProviders.end(),
         [&](const ProtocolProviderEntry& e) { return e.owner == name; }),
         m_ProtocolProviders.end());
+    channels::ChannelHub::Get().RemoveListenersByOwner(pluginId);
     channels::ChannelHub::Get().RemoveListenersByOwner(name);
-    // 2) 翻译器若来自这个插件，必须连同函数指针一起清掉：
-    //    只清 owner 会让 ApplyTranslatorState() 把野指针重新设成有效翻译器。
     if (m_TranslatorOwner == name)
     {
         m_TranslatorFn = nullptr;
         m_TranslatorOwner.clear();
         SetTranslator(nullptr);
     }
-    // 3) 插件自己释放资源；随后 unique_ptr 析构 → FreeLibrary
+    // 须先调用 Shutdown 再移除插件实例以防悬空引用
     if ((*it)->IsInitialized())
         (*it)->Shutdown();
     m_Plugins.erase(it);
-    // 4) entry 标记为未加载，保留 path 以便重新启用
     for (auto& e : m_Entries)
         if (e.name == name)
             e.initialized = false;
@@ -599,6 +610,7 @@ void PluginManager::UnloadPlugin(const std::string& name)
 {
     DisablePlugin(name);
 }
+// 检查是否存在已初始化且处于启用状态的样式宿主插件
 bool PluginManager::AnyStyleOwnerEnabled() const
 {
     for (const auto& p : m_Plugins)
@@ -612,33 +624,31 @@ bool PluginManager::AnyStyleOwnerEnabled() const
     }
     return false;
 }
-// 插件窗口的开关状态存在 <plugins>/window_state.txt，启动时恢复
+// 将当前处于打开状态的插件窗口标题持久化到 window_state.txt
 void PluginManager::SaveWindowState()
 {
-    const std::string path = m_Dir + "/window_state.txt";
-    if (path.empty())
+    if (m_Dir.empty())
         return;
-    FILE* f = nullptr;
-    if (fopen_s(&f, path.c_str(), "wb") != 0)
-        return;
-    if (!f)
+    // 转换 UTF-8 路径并以二进制截断模式覆盖写入状态文件
+    std::ofstream f(Utf8ToPath(m_Dir) / "window_state.txt", std::ios::binary | std::ios::trunc);
+    if (!f.is_open())
         return;
     for (const auto& w : m_Windows)
         if (w.open)
-            std::fprintf(f, "%s\n", w.title.c_str());
-    fclose(f);
+            f << w.title << '\n';
 }
+// 从 window_state.txt 读取记录并恢复对应窗口打开状态
 void PluginManager::LoadWindowState()
 {
-    FILE* f = nullptr;
-    if (fopen_s(&f, (m_Dir + "/window_state.txt").c_str(), "rb") != 0)
+    if (m_Dir.empty())
         return;
-    if (!f)
+    std::ifstream f(Utf8ToPath(m_Dir) / "window_state.txt", std::ios::binary);
+    if (!f.is_open())
         return;
-    char line[256];
-    while (fgets(line, sizeof(line), f))
+    std::string title;
+    while (std::getline(f, title))
     {
-        std::string title = line;
+        // 二进制读取时手动剥离 CRLF 换行符以兼容跨平台格式
         while (!title.empty() && (title.back() == '\n' || title.back() == '\r'))
             title.pop_back();
         if (title.empty())
@@ -647,42 +657,45 @@ void PluginManager::LoadWindowState()
             if (w.title == title)
                 w.open = true;
     }
-    fclose(f);
 }
 void PluginManager::NotifyPluginsChanged()
 {
     if (m_OnPluginsChanged)
         m_OnPluginsChanged();
 }
-// 允许用「显示名」或「.ruiplug 文件名」指定插件（名字含中文时环境变量不好传）
+
+// ----------------------------------------------------------------------------
+// 插件启停与状态管理
+// ----------------------------------------------------------------------------
+// 将插件名或动态库文件主干名解析为统一的插件注册键名
 static std::string ResolvePluginKey(const std::vector<PluginInfo>& entries, const std::string& name)
 {
     for (const auto& e : entries)
     {
         if (e.name == name)
             return name;
-        if (!e.path.empty() && std::filesystem::path(e.path).stem().string() == name)
+        // 兼容按动态库文件主干名传入的调用并统一转 UTF-8 匹配
+        if (!e.path.empty() && FileService::PathToUtf8(std::filesystem::u8path(e.path).stem()) == name)
             return e.name;
     }
     return name;
 }
+// 启用指定插件并在其尚未加载时触发全量插件刷新
 void PluginManager::EnablePlugin(const std::string& rawName)
 {
     const std::string name = ResolvePluginKey(m_Entries, rawName);
     m_Disabled.erase(name);
-    // 之前被真正卸载过：重新从磁盘加载
     const bool loaded = std::any_of(m_Plugins.begin(), m_Plugins.end(),
         [&](const auto& p) { return p && p->Name() == name; });
     if (!loaded)
     {
-        // 单个插件不能脱离 provides/requires 依赖图单独初始化；
-        // 启用时整目录重扫，让宿主重新计算加载顺序。
         RefreshPlugins();
         return;
     }
     ApplyTranslatorState();
     NotifyPluginsChanged();
 }
+// 校验依赖并停止关联协议后停用插件，带安全标志时卸载模块
 void PluginManager::DisablePlugin(const std::string& rawName)
 {
     const std::string name = ResolvePluginKey(m_Entries, rawName);
@@ -698,10 +711,16 @@ void PluginManager::DisablePlugin(const std::string& rawName)
                 return;
             }
     }
+    std::vector<std::string> ownedProtoTypes;
+    for (const auto& pp : m_ProtocolProviders)
+        if (pp.owner == name)
+            ownedProtoTypes.push_back(pp.type);
+    for (const auto& pt : ownedProtoTypes)
+        protocol_runtime::Manager::Get().StopByType(pt);
     m_Disabled.insert(name);
-    // 声明了 SAFE_UNLOAD 的插件：真正卸载，归还内存
     for (const auto& p : m_Plugins)
     {
+        // 仅带 RUI_PLUGIN_FLAG_SAFE_UNLOAD 标志的插件在停用时立即卸载
         if (p && p->Name() == name && p->HasFlag(RUI_PLUGIN_FLAG_SAFE_UNLOAD))
         {
             UnloadModule(name);
@@ -709,8 +728,9 @@ void PluginManager::DisablePlugin(const std::string& rawName)
         }
     }
     ApplyTranslatorState();
-    NotifyPluginsChanged();   // 停用后由宿主退回默认风格
+    NotifyPluginsChanged();
 }
+// 按白名单批量启用插件，传入空列表时清空所有禁用记录
 void PluginManager::EnablePlugins(const std::vector<std::string>& names)
 {
     if (names.empty())
@@ -725,9 +745,6 @@ void PluginManager::EnablePlugins(const std::vector<std::string>& names)
             m_Disabled.insert(entry.name);
     }
 }
-// ==========================================================================
-// 查询
-// ==========================================================================
 bool PluginManager::IsPluginLoaded(const std::string& name) const
 {
     const PluginInfo* info = GetPluginInfo(name);
@@ -740,16 +757,18 @@ bool PluginManager::IsPluginEnabled(const std::string& name) const
         return false;
     return m_Disabled.find(name) == m_Disabled.end();
 }
+// 综合初始化结果、错误描述与禁用集合推导插件生命周期状态
 PluginState PluginManager::GetPluginState(const std::string& name) const
 {
     const PluginInfo* info = GetPluginInfo(name);
     if (!info)
         return PluginState::NotLoaded;
-    // 被用户停用且已卸载：仍显示「已加载（停用）」，不要误报为错误
-    if (!IsPluginEnabled(name))
-        return PluginState::Loaded;
+    const bool disabled = m_Disabled.find(name) != m_Disabled.end();
     if (!info->initialized)
-        return PluginState::Error;
+        // 未初始化但无错误信息且在禁用集合内时判定为已加载未激活
+        return (disabled && info->error.empty()) ? PluginState::Loaded : PluginState::Error;
+    if (disabled)
+        return PluginState::Loaded;
     return PluginState::Active;
 }
 const PluginInfo* PluginManager::GetPluginInfo(const std::string& name) const
@@ -775,11 +794,20 @@ std::vector<std::string> PluginManager::GetEnabledPluginNames() const
             names.push_back(entry.name);
     return names;
 }
+// 批量恢复禁用插件集合并停止其关联协议，随后刷新翻译器状态
 void PluginManager::SetDisabledPlugins(const std::vector<std::string>& names)
 {
     m_Disabled.clear();
     for (const auto& name : names)
+    {
+        std::vector<std::string> ownedProtoTypes;
+        for (const auto& pp : m_ProtocolProviders)
+            if (pp.owner == name)
+                ownedProtoTypes.push_back(pp.type);
+        for (const auto& pt : ownedProtoTypes)
+            protocol_runtime::Manager::Get().StopByType(pt);
         m_Disabled.insert(name);
+    }
     ApplyTranslatorState();
     NotifyPluginsChanged();
     WL_INFO_TAG("PLUGIN", "Restored plugin state: {} disabled", m_Disabled.size());
@@ -798,6 +826,11 @@ bool PluginManager::IsOwnerActive(const std::string& owner) const
         return true;
     return m_Disabled.find(owner) == m_Disabled.end();
 }
+
+// ----------------------------------------------------------------------------
+// 回调上下文与帧调度渲染
+// ----------------------------------------------------------------------------
+// 切换当前回调上下文为指定插件并填充其 ID 与通道权限信息
 void PluginManager::BeginPluginCallback(const std::string& owner)
 {
     m_CurrentOwner = owner;
@@ -817,6 +850,7 @@ void PluginManager::BeginPluginCallback(const std::string& owner)
         }
     }
 }
+// 清空当前活跃插件回调上下文信息以防权限越界复用
 void PluginManager::EndPluginCallback()
 {
     m_CurrentOwner.clear();
@@ -825,6 +859,7 @@ void PluginManager::EndPluginCallback()
     m_CurrentProvides.clear();
     m_CurrentRequires.clear();
 }
+// 依据当前翻译插件的注册与启用状态更新全局翻译器回调
 void PluginManager::ApplyTranslatorState()
 {
     if (!m_TranslatorFn)
@@ -835,85 +870,110 @@ void PluginManager::ApplyTranslatorState()
     const bool active = m_TranslatorOwner.empty() || IsOwnerActive(m_TranslatorOwner);
     SetTranslator(active ? m_TranslatorFn : nullptr);
 }
-// ==========================================================================
-// 每帧
-// ==========================================================================
+// 驱动活跃插件的定时 Tick 回调并派发 ChannelHub 异步消息
 void PluginManager::OnUpdate(float dt)
 {
-    for (auto& tick : m_Ticks)
+    // 提前拷贝回调字段并保存外层路径，防止回调重入或容器变更失效
+    for (size_t i = 0; i < m_Ticks.size(); ++i)
     {
-        if (!tick.callback || !IsOwnerActive(tick.owner))
+        if (!m_Ticks[i].callback || !IsOwnerActive(m_Ticks[i].owner))
             continue;
-        tick.accum += dt;
-        if (tick.interval > 0.0f && tick.accum < tick.interval)
+        m_Ticks[i].accum += dt;
+        if (m_Ticks[i].interval > 0.0f && m_Ticks[i].accum < m_Ticks[i].interval)
             continue;
-        tick.accum = 0.0f;
-        BeginPluginCallback(tick.owner);
-        tick.callback(tick.user, dt);
+        m_Ticks[i].accum = 0.0f;
+        const std::string owner = m_Ticks[i].owner;
+        const std::string ownerPath = m_Ticks[i].ownerPath;
+        auto cb = m_Ticks[i].callback;
+        void* user = m_Ticks[i].user;
+        const std::string savedOwnerPath = m_CurrentOwnerPath;
+        BeginPluginCallback(owner);
+        m_CurrentOwnerPath = ownerPath;
+        cb(user, dt);
+        m_CurrentOwnerPath = savedOwnerPath;
         EndPluginCallback();
     }
     channels::ChannelHub::Get().Dispatch();
 }
+// 渲染插件注册的可见 ImGui 窗口与全局叠加层并同步开关状态
 void PluginManager::OnUIRender()
 {
-    for (auto& window : m_Windows)
+    // 使用索引遍历并提前拷贝窗口元数据以兼容回调内修改窗口列表
+    for (size_t i = 0; i < m_Windows.size(); ++i)
     {
-        if (!window.open || !window.draw || !IsOwnerActive(window.owner))
+        if (!m_Windows[i].open || !m_Windows[i].visible || !m_Windows[i].draw ||
+            !IsOwnerActive(m_Windows[i].owner))
             continue;
-        // 第一次打开：给一个居中、可用的浮动尺寸。
-        // 否则新窗口是 0×0，Begin 返回 false，用户只看到空白标签页。
-        if (m_PendingFocus.count(window.title) > 0)
+        const int handle = m_Windows[i].handle;
+        const std::string title = m_Windows[i].title;
+        const std::string owner = m_Windows[i].owner;
+        const std::string ownerPath = m_Windows[i].ownerPath;
+        auto drawFn = m_Windows[i].draw;
+        void* user = m_Windows[i].user;
+        // 待聚焦窗口先定位至主视口中心并设定首次默认尺寸
+        if (m_PendingFocus.count(title) > 0)
         {
             const ImGuiViewport* vp = ImGui::GetMainViewport();
             ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f,
                 vp->WorkPos.y + vp->WorkSize.y * 0.5f),
                 ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-            // 插件可以用 window_set_size 提自己的尺寸，否则用默认值
-            const float w = (window.wantW > 0.0f) ? window.wantW : 920.0f;
-            const float h = (window.wantH > 0.0f) ? window.wantH : 620.0f;
-            // FirstUseEver：用户调过的位置/尺寸会被 imgui.ini 记住，不再每帧覆盖
+            const float w = (m_Windows[i].wantW > 0.0f) ? m_Windows[i].wantW : 920.0f;
+            const float h = (m_Windows[i].wantH > 0.0f) ? m_Windows[i].wantH : 620.0f;
             ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_FirstUseEver);
         }
-        // 一次性停靠请求
-        auto dockIt = m_DockRequests.find(window.title);
+        // 消费一次性停靠请求并通过 ImGuiCond_Always 绑定目标 DockID
+        auto dockIt = m_DockRequests.find(title);
         if (dockIt != m_DockRequests.end())
         {
             ImGui::SetNextWindowDockID(dockIt->second, ImGuiCond_Always);
             m_DockRequests.erase(dockIt);
         }
-        const bool wasOpen = window.open;
-        int openFlag = window.open ? 1 : 0;
-        const int stackBefore = ImGui::GetCurrentContext()->CurrentWindowStack.Size;
+        const bool wasOpen = m_Windows[i].open;
+        bool openBool = m_Windows[i].open;
+        int openFlag = openBool ? 1 : 0;
         const std::string savedOwnerPath = m_CurrentOwnerPath;
-        BeginPluginCallback(window.owner);
-        m_CurrentOwnerPath = window.ownerPath;
-        if (ImGui::Begin(window.title.c_str(), &window.open))
-            window.draw(window.user, &openFlag);
+        BeginPluginCallback(owner);
+        m_CurrentOwnerPath = ownerPath;
+        // ImGui 要求 Begin 与 End 严格成对调用，即使折叠也须配对结束
+        if (ImGui::Begin(title.c_str(), &openBool))
+            drawFn(user, &openFlag);
         ImGui::End();
         m_CurrentOwnerPath = savedOwnerPath;
         EndPluginCallback();
-        // 从菜单/侧栏打开时把窗口提到前台
-        if (m_PendingFocus.erase(window.title) > 0)
-            ImGui::SetWindowFocus(window.title.c_str());
-        // 用户点了关闭按钮 → 记住状态
-        if (wasOpen && !window.open)
+        // 合并 ImGui 关闭按钮与插件内关闭标记并按句柄回写开关状态
+        const bool finalOpen = openBool && (openFlag != 0);
+        for (auto& w : m_Windows)
+        {
+            if (w.handle == handle)
+            {
+                w.open = finalOpen;
+                break;
+            }
+        }
+        if (m_PendingFocus.erase(title) > 0)
+            ImGui::SetWindowFocus(title.c_str());
+        if (wasOpen && !finalOpen)
             SaveWindowState();
     }
-    // 覆盖层：在所有窗口之后绘制（选区框、录制角标等）
-    for (const auto& ov : m_Overlays)
+    // 拷贝叠加层列表后逐项渲染以支持回调期间安全修改原容器
+    const auto overlays = m_Overlays;
+    for (const auto& ov : overlays)
     {
         if (ov.draw && IsOwnerActive(ov.owner))
         {
+            const std::string savedOwnerPath = m_CurrentOwnerPath;
             BeginPluginCallback(ov.owner);
             m_CurrentOwnerPath = ov.ownerPath;
             ov.draw(ov.user);
-            m_CurrentOwnerPath.clear();
+            m_CurrentOwnerPath = savedOwnerPath;
             EndPluginCallback();
         }
     }
 }
-// 插件窗口的开关列表（宿主菜单里勾选）
-// 某个插件注册的窗口标题（侧栏/详情里用来列开关）
+
+// ----------------------------------------------------------------------------
+// 窗口与停靠管理接口
+// ----------------------------------------------------------------------------
 std::vector<std::string> PluginManager::GetWindowsOf(const std::string& owner) const
 {
     std::vector<std::string> out;
@@ -922,9 +982,6 @@ std::vector<std::string> PluginManager::GetWindowsOf(const std::string& owner) c
             out.push_back(w.title);
     return out;
 }
-// ==========================================================================
-// 窗口控制
-// ==========================================================================
 void PluginManager::DockWindowToDock(const std::string& title, ImGuiID dockId)
 {
     m_DockRequests[title] = dockId;
@@ -935,6 +992,7 @@ int PluginManager::ApiPanelOpenCount()
         return 0;
     return s_Instance->m_PanelOpenCounter();
 }
+// 向插件 C 接口导出当前打开窗口标题列表并按当前插件过滤
 int PluginManager::ApiWindowListOpen(const char** out, int cap)
 {
     if (!s_Instance || !out || cap <= 0)
@@ -943,6 +1001,7 @@ int PluginManager::ApiWindowListOpen(const char** out, int cap)
     for (const auto& w : s_Instance->m_Windows)
     {
         if (n >= cap) break;
+        // 处于插件回调上下文中时仅返回归属于当前插件的窗口标题
         if (!s_Instance->m_CurrentOwner.empty() && w.owner != s_Instance->m_CurrentOwner)
             continue;
         if (w.open) out[n++] = w.title.c_str();
@@ -963,8 +1022,10 @@ int PluginManager::WindowInDock(const char* title, unsigned int rootDockId)
 {
     return ApiWindowInDock(title, rootDockId);
 }
+// 查询指定 ImGui 窗口是否挂载在给定根停靠节点下
 int PluginManager::ApiWindowInDock(const char* title, unsigned int rootDockId)
 {
+    // 沿 DockNode 父链上溯至根节点比对 ID，无上下文或窗口返回 -1
     ImGuiContext* ctx = ImGui::GetCurrentContext();
     if (!ctx || !title)
         return -1;
@@ -985,6 +1046,7 @@ bool PluginManager::HasWindow(const char* title) const
         if (w.title == title) return true;
     return false;
 }
+// 设置指定窗口的开关状态，打开时请求聚焦并持久化窗口状态
 void PluginManager::SetWindowOpen(const char* title, bool open)
 {
     if (!title)
@@ -994,8 +1056,8 @@ void PluginManager::SetWindowOpen(const char* title, bool open)
         {
             window.open = open;
             if (open)
-                m_PendingFocus.insert(window.title);   // 打开时置前
-            SaveWindowState();                          // 记住开关状态
+                m_PendingFocus.insert(window.title);
+            SaveWindowState();
             return;
         }
 }
@@ -1016,10 +1078,12 @@ std::vector<std::string> PluginManager::GetWindowTitles() const
         titles.push_back(window.title);
     return titles;
 }
-// ==========================================================================
-// 状态快照
-// ==========================================================================
+
+// ----------------------------------------------------------------------------
+// 状态快照采集与路径读取
+// ----------------------------------------------------------------------------
 namespace {
+    // 向状态快照追加一条数值条目并在越界时安全忽略
     void PushValue(RuiStateSnapshot* out, int& count,
         const std::string& path, const std::string& label,
         double value, int kind)
@@ -1033,28 +1097,29 @@ namespace {
         entry.kind = kind;
         entry._pad = 0;
     }
-} // namespace
+}
+// 采集手柄输入、驱动输出与逻辑图全局变量填充状态快照
 int PluginManager::FillSnapshot(RuiStateSnapshot* out) const
 {
+    // 通过 struct_size 校验插件与宿主间的 ABI 结构体版本
     if (!out || out->struct_size != (uint32_t)sizeof(RuiStateSnapshot))
         return 0;
     out->value_count = 0;
     out->is_linked = (m_RobotState && m_RobotState->IsLinked()) ? 1 : 0;
     int count = 0;
-    // ---- 手柄：当前链路的字段值（与驱动/面板同一份数据）----
     {
         std::map<std::string, float> fields;
+        // 仅读取首个活跃输入设备的字段并以 gamepad/ 前缀导出
         if (input::InputRuntime::Get().ApplyFirst(fields))
             for (const auto& kv : fields)
                 PushValue(out, count, "gamepad/" + kv.first, kv.first, kv.second, 2);
     }
-    // ---- 运行时输出：直接读驱动线程的真实输出（旧求值器已删除）----
     {
+        // 驱动输出仅取首个运行中管线，逻辑图仅取当前选中图全局变量
         const auto pipes = drive::RunningNames();
         if (!pipes.empty())
             for (const auto& kv : drive::GetOutputValuesNamed(pipes.front()))
             PushValue(out, count, "out/" + kv.first, kv.first, kv.second, 4);
-        // 全局变量：取编辑器图里 visible 的那几个（只读展示）
         if (m_NGM)
             if (const LogicGraph* g = m_NGM->GetSelectedGraph())
                 for (const auto& global : g->GetGlobals())
@@ -1063,8 +1128,10 @@ int PluginManager::FillSnapshot(RuiStateSnapshot* out) const
     out->value_count = count;
     return count;
 }
+// 按路径查询当前状态快照中的对应数值
 bool PluginManager::ReadPath(const std::string& path, double& value) const
 {
+    // 使用 thread_local 快照缓冲避免高频查询时重复栈分配
     static thread_local RuiStateSnapshot snapshot{};
     snapshot.struct_size = (uint32_t)sizeof(RuiStateSnapshot);
     const int count = FillSnapshot(&snapshot);
@@ -1078,20 +1145,19 @@ bool PluginManager::ReadPath(const std::string& path, double& value) const
     }
     return false;
 }
-// ==========================================================================
-// 文件打开路由（v13）
-// ==========================================================================
+
+// ----------------------------------------------------------------------------
+// 文件处理器注册与分发
+// ----------------------------------------------------------------------------
+// 根据 UTF-8 文件路径扩展名匹配活跃插件处理器并打开文件
 bool PluginManager::OpenFileWithPlugin(const std::string& utf8Path)
 {
     if (utf8Path.empty())
         return false;
-    // 后缀（小写，不含点）
     std::string ext;
     const size_t dot = utf8Path.find_last_of('.');
     if (dot != std::string::npos)
-        ext = utf8Path.substr(dot + 1);
-    for (auto& ch : ext)
-        ch = (char)std::tolower((unsigned char)ch);
+        ext = rui::ToLower(utf8Path.substr(dot + 1));
     if (ext.empty())
         return false;
     for (const auto& h : m_FileHandlers)
@@ -1110,6 +1176,7 @@ bool PluginManager::OpenFileWithPlugin(const std::string& utf8Path)
     return false;
 }
 
+// 为当前加载插件注册逗号分隔的扩展名列表并返回句柄
 int PluginManager::ApiFileHandlerAdd(const char* exts, void (*open)(void*, const char*), void* user)
 {
     if (!s_Instance || !exts || !open || !*exts)
@@ -1119,19 +1186,16 @@ int PluginManager::ApiFileHandlerAdd(const char* exts, void (*open)(void*, const
     e.ownerPath = s_Instance->m_CurrentOwnerPath;
     e.open = open;
     e.user = user;
-    // "mp4,mov , mkv" → {"mp4","mov","mkv"}
     std::string cur;
     for (const char* p = exts; ; ++p)
     {
         const bool end = (*p == '\0' || *p == ',');
         if (end)
         {
-            while (!cur.empty() && (cur.front() == ' ' || cur.front() == '.'))
+            // 规范化扩展名：去除空白、前导点号并统一转为小写
+            cur = rui::ToLower(rui::Trim(cur));
+            while (!cur.empty() && cur.front() == '.')
                 cur.erase(cur.begin());
-            while (!cur.empty() && cur.back() == ' ')
-                cur.pop_back();
-            for (auto& ch : cur)
-                ch = (char)std::tolower((unsigned char)ch);
             if (!cur.empty())
                 e.exts.push_back(cur);
             cur.clear();
@@ -1147,6 +1211,7 @@ int PluginManager::ApiFileHandlerAdd(const char* exts, void (*open)(void*, const
     return s_Instance->m_FileHandlers.back().handle;
 }
 
+// 按句柄注销已注册的插件文件处理器
 void PluginManager::ApiFileHandlerRemove(int handle)
 {
     if (!s_Instance)
@@ -1156,16 +1221,16 @@ void PluginManager::ApiFileHandlerRemove(int handle)
         [&](const FileHandlerEntry& e) { return e.handle == handle; }), v.end());
 }
 
-// ==========================================================================
-// 纹理（v13）：插件上交 RGBA8 像素，宿主负责上传
-// ==========================================================================
-// 句柄的语义：返回值直接当 ImTextureID 用，也就是 Vulkan descriptor set，
-// 不是 Walnut::Image 对象指针（把它当纹理 ID 会画出噪声）。
+// ----------------------------------------------------------------------------
+// 插件纹理资源管理
+// ----------------------------------------------------------------------------
+// 创建 RGBA 格式 Walnut::Image 纹理并返回描述符句柄
 void* PluginManager::ApiTextureCreate(int w, int h, const void* rgba)
 {
     if (!s_Instance || w <= 0 || h <= 0)
         return nullptr;
     auto* img = new Walnut::Image((uint32_t)w, (uint32_t)h, Walnut::ImageFormat::RGBA, rgba);
+    // 以 ImGui 描述符指针作为句柄并在 m_Textures 中托管生命周期
     void* handle = (void*)img->GetDescriptorSet();
     if (!handle)
     {
@@ -1176,6 +1241,7 @@ void* PluginManager::ApiTextureCreate(int w, int h, const void* rgba)
     return handle;
 }
 
+// 原地更新已有插件纹理的像素数据，尺寸不匹配时拒绝更新
 void PluginManager::ApiTextureUpdate(void* tex, int w, int h, const void* rgba)
 {
     if (!s_Instance || !tex || w <= 0 || h <= 0 || !rgba)
@@ -1186,14 +1252,14 @@ void PluginManager::ApiTextureUpdate(void* tex, int w, int h, const void* rgba)
     auto* img = static_cast<Walnut::Image*>(it->second);
     if ((int)img->GetWidth() != w || (int)img->GetHeight() != h)
     {
-        // 尺寸变了要重建纹理（descriptor set 会变，句柄随之失效）
-        WL_WARN_TAG("PLUGIN", "纹理尺寸变化 {}x{} -> {}x{}，插件应重新创建", 
+        WL_WARN_TAG("PLUGIN", "纹理尺寸变化 {}x{} -> {}x{}，插件应重新创建",
             img->GetWidth(), img->GetHeight(), w, h);
         return;
     }
     img->SetData(rgba);
 }
 
+// 销毁指定句柄对应的 Walnut::Image 并从纹理表移除
 void PluginManager::ApiTextureDestroy(void* tex)
 {
     if (!s_Instance || !tex)
@@ -1204,10 +1270,16 @@ void PluginManager::ApiTextureDestroy(void* tex)
     delete static_cast<Walnut::Image*>(it->second);
     s_Instance->m_Textures.erase(it);
 }
+
+// ----------------------------------------------------------------------------
+// 插件扩展接口导出与导入
+// ----------------------------------------------------------------------------
+// 在初始化阶段校验声明后向宿主注册或更新插件导出接口
 int PluginManager::ApiExtensionExport(const char* id, uint32_t version, void* api)
 {
     if (!s_Instance || !id || !*id || !api)
         return -1;
+    // 仅允许在 initializePlugin 上下文中导出且须匹配所有者
     if (s_Instance->m_CurrentOwner.empty() || s_Instance->m_CurrentOwnerId.empty())
     {
         WL_ERROR_TAG("PLUGIN", "extension_export 只能在 initializePlugin 内调用");
@@ -1223,6 +1295,7 @@ int PluginManager::ApiExtensionExport(const char* id, uint32_t version, void* ap
     {
         if (ExtensionBaseId(e.id) != base)
             continue;
+        // 同一基础扩展 ID 不允许被其他插件跨属主覆盖注册
         if (e.owner != s_Instance->m_CurrentOwner)
         {
             WL_ERROR_TAG("PLUGIN", "扩展 {} 已被 {} 占用", base, e.owner);
@@ -1242,6 +1315,7 @@ int PluginManager::ApiExtensionExport(const char* id, uint32_t version, void* ap
     WL_INFO_TAG("PLUGIN", "{} 导出扩展 {} v{}", s_Instance->m_CurrentOwnerId, base, version);
     return 0;
 }
+// 校验依赖声明与最低版本要求后导入活跃插件的扩展接口
 void* PluginManager::ApiExtensionImport(const char* id, uint32_t minVersion, uint32_t* outVersion)
 {
     if (outVersion) *outVersion = 0;
@@ -1259,6 +1333,7 @@ void* PluginManager::ApiExtensionImport(const char* id, uint32_t minVersion, uin
     {
         if (ExtensionBaseId(e.id) != base)
             continue;
+        // 即使扩展已注册，若提供方当前非活跃状态仍拒绝导入
         if (!s_Instance->IsOwnerActive(e.owner))
             return nullptr;
         if (e.version < minVersion)
@@ -1272,6 +1347,11 @@ void* PluginManager::ApiExtensionImport(const char* id, uint32_t minVersion, uin
     WL_WARN_TAG("PLUGIN", "{} 引用未加载的扩展 {}", s_Instance->m_CurrentOwnerId, base);
     return nullptr;
 }
+
+// ----------------------------------------------------------------------------
+// 通道目录与数据订阅发布
+// ----------------------------------------------------------------------------
+// 向 ChannelHub 订阅通道目录变更并转为 C ABI 事件回调
 int PluginManager::ApiCatalogSubscribe(void (*callback)(const RuiCatalogEvent*, void*), void* user)
 {
     if (!s_Instance || !callback || s_Instance->m_CurrentOwnerId.empty())
@@ -1296,6 +1376,7 @@ int PluginManager::ApiCatalogSubscribe(void (*callback)(const RuiCatalogEvent*, 
         out.meta.range_max = event.meta.rangeMax;
         out.meta.step = event.meta.step;
         out.meta.decimals = event.meta.decimals;
+        // 将枚举项与属性字典拼接为分号分隔的 key=value 字符串以兼容 C ABI
         std::string labels;
         for (const auto& e : event.meta.enums)
         {
@@ -1316,10 +1397,12 @@ int PluginManager::ApiCatalogSubscribe(void (*callback)(const RuiCatalogEvent*, 
     };
     return channels::ChannelHub::Get().AddCatalogListener(std::move(listener), owner);
 }
+// 按订阅令牌取消通道目录变更监听
 void PluginManager::ApiCatalogUnsubscribe(int token)
 {
     channels::ChannelHub::Get().RemoveCatalogListener(token);
 }
+// 校验读权限后向 ChannelHub 订阅指定通道数值样本
 int PluginManager::ApiChannelSubscribe(const char* id, uint32_t minIntervalMs,
     void (*callback)(const RuiSample*, void*), void* user)
 {
@@ -1343,16 +1426,19 @@ int PluginManager::ApiChannelSubscribe(const char* id, uint32_t minIntervalMs,
     return channels::ChannelHub::Get().AddValueListener(channel, minIntervalMs,
         std::move(listener), owner);
 }
+// 按订阅令牌取消通道数值样本监听
 void PluginManager::ApiChannelUnsubscribe(int token)
 {
     channels::ChannelHub::Get().RemoveValueListener(token);
 }
+// 校验命名空间与写权限后以当前插件名义发布通道数据
 int PluginManager::ApiChannelPublish(const RuiSample* sample)
 {
     if (!sample || !sample->channel || !s_Instance)
         return -1;
     const std::string id = sample->channel;
     const std::string prefix = "plugin/" + s_Instance->m_CurrentOwnerId + "/";
+    // 强制要求发布通道必须位于 plugin/<ownerId>/ 命名空间下
     if (s_Instance->m_CurrentOwnerId.empty() || id.rfind(prefix, 0) != 0)
     {
         WL_ERROR_TAG("PLUGIN", "channel_publish 只能写 {}*", prefix);
@@ -1374,6 +1460,7 @@ int PluginManager::ApiChannelPublish(const RuiSample* sample)
     return 0;
 }
 
+// 校验写权限与样本合法性后向指定通道写入控制或状态数据
 int PluginManager::ApiChannelWrite(const RuiSample* sample)
 {
     if (!sample || !sample->channel || !s_Instance)

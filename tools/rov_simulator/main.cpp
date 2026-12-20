@@ -1,11 +1,12 @@
-// ==========================================================================
-// rov_simulator — 独立 ROV MuJoCo 仿真器
-// --------------------------------------------------------------------------
-// · 双击启动是配置/控制窗口（ImGui + GLFW + OpenGL3）
-// · 跑起来后同一个窗口里显示 MuJoCo 3D（mjv/mjr），不再依赖命令行
-// · 读取 .protocol，作为“假设备”用 UDP/TCP 与宿主收发
-// · YAML 绑定表：协议字段 ↔ MuJoCo body/actuator/joint/sensor
-// ==========================================================================
+// ============================================================================
+// File   : tools/rov_simulator/main.cpp
+// Module : Tools / Simulator
+// Brief  : 集成 MuJoCo 物理仿真、协议收发与 RTSP/JPEG 视频推流的 ROV 模拟器
+// Details:
+//   - 定义 Config、CommandBinding、SensorBinding 与 ClPidState 管理绑定与闭环 PID
+//   - 基于 mujoco、GLFW 与 ImGui 实现离屏 FBO 三维视口渲染及 PublishViewportFrame
+//   - 通过 g_netThread 收发 proto::Frame，并由 GstRTSPServer 与 PushRtspJpeg 推流画面
+// ============================================================================
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <winsock2.h>
@@ -33,8 +34,8 @@
 #include "backends/imgui_impl_glfw.h"
 #include "backends/imgui_impl_opengl3.h"
 
-#include "Protocol.h"
-#include "ProtocolStream.h"
+#include "model/ProtocolModel.h"
+#include "model/ProtocolStream.h"
 
 #include <yaml-cpp/yaml.h>
 
@@ -64,35 +65,38 @@
 
 namespace fs = std::filesystem;
 
-// --------------------------------------------------------------------------
-// 绑定表
-// --------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// 配置映射与仿真参数结构
+// ----------------------------------------------------------------------------
+// 描述协议指令到物理执行目标的映射、缩放限幅及运行状态
 struct CommandBinding
 {
-    std::string from;        // "Motion.X"
-    std::string kind;        // body_wrench / actuator / joint_torque
+    std::string from;
+    std::string kind;
     std::string body, actuator, joint;
     int         component = 0;
     double      scale = 1.0, offset = 0.0;
     double      clampMin = -1e9, clampMax = 1e9;
-    double      tau = 0.0;   // >0 一阶低通
+    double      tau = 0.0;
     double      applied = 0.0;
-    int         id = -1;     // 解析后的 body/actuator/joint id
+    int         id = -1;
 };
 
+// 描述物理量、传感器或常量到协议输出字段的映射与坐标变换参数
 struct SensorBinding
 {
-    std::string to;          // "Sensor.Depth"
-    std::string kind;        // body / joint / sensor / constant
+    std::string to;
+    std::string kind;
     std::string body, joint, sensor;
-    std::string source;      // position / quaternion / linear_velocity / angular_velocity / joint_position / joint_velocity / sensordata
-    std::string transform;   // euler_roll / euler_pitch / euler_yaw
+    std::string source;
+    std::string transform;
     int         component = 0;
     double      scale = 1.0, offset = 0.0;
     double      constant = 0.0;
     int         id = -1;
 };
 
+// 保存仿真器网络、物理引擎、流体浮力、控制调参及双向绑定配置
 struct Config
 {
     std::string model;
@@ -100,8 +104,8 @@ struct Config
     int         port = 2200;
     int         streamPort = 8080;
     int         rtspPort = 8554;
-    std::string transport = "udp";   // udp / tcp
-    bool        tcpSplit = false;    // 测试：TCP 回包拆成两段发
+    std::string transport = "udp";
+    bool        tcpSplit = false;
     double      physicsHz = 500.0;
     double      rxHz = 100.0;
     bool        headless = false;
@@ -109,45 +113,40 @@ struct Config
     std::string title = "ROV Simulator";
     double      density = -1.0;
     double      viscosity = -1.0;
-    // 自定义浮力（MuJoCo 的流体模型只做附加质量/阻力，不含阿基米德浮力）：
-    // factor=1 时净浮力刚好抵消总重力（零浮力）；center 是浮心（机体系，要高于重心才稳）
     double      buoyFactor = 1.0;
     double      buoyCenter[3] = { 0.0, 0.0, 0.17 };
-    // ---- 面板可调参数（运行时实时生效） ----
-    double      tuneLinScale = 1.0;      // 平移推力倍率（X/Y/Z）
-    double      tuneRotScale = 1.0;      // 旋转力矩倍率（RX/RY/RZ）
-    double      tuneLevelKp = 500.0;     // 自动水平 P
-    double      tuneLevelKd = 120.0;     // 自动水平 D
-    double      tuneYawDamp = 60.0;      // 偏航阻尼
-    double      tuneTrimFx = 0.0;        // 横向偏航配平系数（×fx）
-    double      tuneTrimFy = 0.0;        // 前后偏航配平系数（×fy）
-    double      tunePropSpeed = 90.0;    // 桨叶视觉转速上限
-    // ---- 平移闭环（位置保持，串联 PID）----
-    // 闭环增益：每个自由度独立（下标 0/1/2 = X/Y/Z，姿态为机体 X/Y/Z 即 R/P/Y）
-    double      tuneClPosKp[3] = { 1.0, 1.0, 1.0 };       // 位置外环 P
-    double      tuneClPosKi[3] = { 0.0, 0.0, 0.0 };       // 位置外环 I
-    double      tuneClPosKd[3] = { 0.0, 0.0, 0.0 };       // 位置外环 D
-    double      tuneClVelKp[3] = { 800.0, 800.0, 800.0 }; // 速度内环 P
+    double      tuneLinScale = 1.0;
+    double      tuneRotScale = 1.0;
+    double      tuneLevelKp = 500.0;
+    double      tuneLevelKd = 120.0;
+    double      tuneYawDamp = 60.0;
+    double      tuneTrimFx = 0.0;
+    double      tuneTrimFy = 0.0;
+    double      tunePropSpeed = 90.0;
+    double      tuneClPosKp[3] = { 1.0, 1.0, 1.0 };
+    double      tuneClPosKi[3] = { 0.0, 0.0, 0.0 };
+    double      tuneClPosKd[3] = { 0.0, 0.0, 0.0 };
+    double      tuneClVelKp[3] = { 800.0, 800.0, 800.0 };
     double      tuneClVelKi[3] = { 100.0, 100.0, 100.0 };
     double      tuneClVelKd[3] = { 30.0, 30.0, 30.0 };
-    double      tuneClAttKp[3] = { 2.0, 2.0, 2.0 };       // 姿态外环 P
+    double      tuneClAttKp[3] = { 2.0, 2.0, 2.0 };
     double      tuneClAttKi[3] = { 0.0, 0.0, 0.0 };
     double      tuneClAttKd[3] = { 0.0, 0.0, 0.0 };
-    double      tuneClRateKp[3] = { 80.0, 80.0, 80.0 };   // 角速度内环 P
+    double      tuneClRateKp[3] = { 80.0, 80.0, 80.0 };
     double      tuneClRateKi[3] = { 80.0, 80.0, 80.0 };
     double      tuneClRateKd[3] = { 2.0, 2.0, 2.0 };
-    // 归一化速度控制：Motion.X/Y/Z 是 -1..1 的速度指令（× max_linear_speed），
-    // Motion.RX/RY/RZ 是 -1..1 的角速度指令（× max_angular_speed）。
-    // 用速度误差做 P 控制得到力/力矩，而不是直接当力用。
     bool        velocityControl = false;
-    double      maxLinearSpeed = 0.6;    // m/s
-    double      maxAngularSpeed = 0.8;   // rad/s
-    double      velocityGain = 600.0;    // N / (m/s)
-    double      angularGain = 60.0;      // N·m / (rad/s)
+    double      maxLinearSpeed = 0.6;
+    double      maxAngularSpeed = 0.8;
+    double      velocityGain = 600.0;
+    double      angularGain = 60.0;
     std::vector<CommandBinding> commands;
     std::vector<SensorBinding>  sensors;
 };
 
+// ----------------------------------------------------------------------------
+// 全局仿真状态与并发同步变量
+// ----------------------------------------------------------------------------
 static Config g_cfg;
 static proto::Model g_pm;
 static std::vector<proto::Frame> g_txFrames, g_rxFrames;
@@ -158,14 +157,13 @@ static mjData*  g_d = nullptr;
 static std::atomic<bool> g_run{ true };
 static std::atomic<bool> g_paused{ false };
 static std::atomic<bool> g_verbose{ false };
-// 控制链接：false = 手动模式（侧栏可改值，直接作用于仿真）；true = 由宿主帧驱动
 static std::atomic<bool> g_linkEnabled{ true };
-// 平移闭环：只接管 X/Y/Z 平移，姿态和夹爪仍走原指令
 static std::atomic<bool> g_closedLoop{ false };
 static double g_clTargetWorld[3] = { 0.0, 0.0, 0.0 };
-static double g_clQuatTarget[4] = { 1.0, 0.0, 0.0, 0.0 };   // 目标姿态（世界系）
-static double g_clTargetRpy[3] = { 0.0, 0.0, 0.0 };         // 目标姿态 R/P/Y（度，供面板编辑）
-static bool g_clTargetSet = false;                          // 是否有明确目标（否则首次开启抓当前）
+static double g_clQuatTarget[4] = { 1.0, 0.0, 0.0, 0.0 };
+static double g_clTargetRpy[3] = { 0.0, 0.0, 0.0 };
+static bool g_clTargetSet = false;
+// 记录闭环控制单轴 PID 积分累积量与上一拍误差状态
 struct ClPidState { double i = 0.0, prev = 0.0; bool hasPrev = false; };
 static ClPidState g_clVelPid[3];
 static ClPidState g_clRatePid[3];
@@ -192,7 +190,9 @@ static std::mutex g_valMx;
 static std::map<std::string, double> g_cmdValues;
 static std::map<std::string, double> g_sensorValues;
 
-// viewer
+// ----------------------------------------------------------------------------
+// Win32 窗口与标题栏状态
+// ----------------------------------------------------------------------------
 static GLFWwindow* g_mainWin = nullptr;
 static HWND g_mainHwnd = nullptr;
 static WNDPROC g_oldWndProc = nullptr;
@@ -203,7 +203,9 @@ static constexpr float kTitleBarHeight = 40.0f;
 static bool g_fullscreen = false;
 static RECT g_savedWindowRect{};
 
-// MJPEG over HTTP 推流
+// ----------------------------------------------------------------------------
+// HTTP MJPEG 与 RTSP 推流状态
+// ----------------------------------------------------------------------------
 static std::atomic<bool> g_streamRun{ false };
 static std::atomic<int> g_streamClients{ 0 };
 static std::mutex g_jpegMx;
@@ -212,7 +214,6 @@ static std::atomic<unsigned long long> g_jpegSeq{ 0 };
 static SOCKET g_streamListen = INVALID_SOCKET;
 static std::thread g_streamThread;
 
-// GStreamer RTSP（Robot-UI 的 rtspsrc 可直接吃）
 static GstRTSPServer* g_rtspServer = nullptr;
 static GMainLoop* g_rtspLoop = nullptr;
 static GMainContext* g_rtspContext = nullptr;
@@ -236,7 +237,9 @@ static mjrContext g_con;
 static int g_button = -1;
 static double g_lastX = 0.0, g_lastY = 0.0;
 
-// 离屏 3D 视口（供 ImGui 停靠窗口显示）
+// ----------------------------------------------------------------------------
+// OpenGL FBO 扩展与离屏渲染缓冲
+// ----------------------------------------------------------------------------
 #ifndef GL_FRAMEBUFFER
 #define GL_FRAMEBUFFER 0x8D40
 #define GL_COLOR_ATTACHMENT0 0x8CE0
@@ -274,16 +277,17 @@ static GLuint g_fbo = 0, g_fboTex = 0, g_fboDepth = 0;
 static int g_fboW = 0, g_fboH = 0;
 static bool g_fboReady = false;
 
-// mjr 自己的离屏缓冲（阴影 pass 会绑定它，skybox 才不会跑到默认窗口）
 static GLuint g_viewTex = 0;
 static int g_viewW = 0, g_viewH = 0;
 static std::vector<unsigned char> g_viewPix;
 
-// 配置界面
+// ----------------------------------------------------------------------------
+// ImGui 界面输入与状态缓存
+// ----------------------------------------------------------------------------
 static char g_uiModel[512] = {};
 static char g_uiHost[64] = "127.0.0.1";
 static int  g_uiPort = 2200;
-static int  g_uiTransport = 0;      // 0=UDP 1=TCP
+static int  g_uiTransport = 0;
 static float g_uiPhysHz = 500.0f;
 static float g_uiRxHz = 100.0f;
 static std::string g_uiConfigPath;
@@ -291,7 +295,9 @@ static std::string g_screenshotPath;
 static int g_frameNo = 0;
 static std::string g_uiMessage;
 
-// --------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// 日志与基础工具函数
+// ----------------------------------------------------------------------------
 static std::string NowText()
 {
     using namespace std::chrono;
@@ -304,6 +310,7 @@ static std::string NowText()
     return buf;
 }
 
+// 格式化带时间戳的日志并同步输出至日志文件、控制台与界面队列
 static void Log(const char* fmt, ...)
 {
     char buf[1024];
@@ -312,6 +319,7 @@ static void Log(const char* fmt, ...)
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     const std::string text = "[" + NowText() + "] " + buf;
+    // 使用 g_logMx 保护静态文件流与环形日志队列的跨线程并发写入
     std::lock_guard<std::mutex> lk(g_logMx);
     static std::ofstream file("rov_simulator.log", std::ios::app);
     if (file)
@@ -319,13 +327,13 @@ static void Log(const char* fmt, ...)
         file << text << "\n";
         file.flush();
     }
-    // GUI（Windows 子系统）没有控制台，printf 会碰到无效 stdout，不能无条件调用
     if (GetConsoleWindow() != nullptr)
     {
         std::printf("%s\n", text.c_str());
         std::fflush(stdout);
     }
     g_logLines.push_back(text);
+    // 限制内存日志队列最多保留 200 条以防界面缓存无限增长
     while (g_logLines.size() > 200)
         g_logLines.pop_front();
 }
@@ -347,6 +355,7 @@ static bool Str(const YAML::Node& n, std::string& out)
     return true;
 }
 
+// 将配置中的轴向或六维力分量名称解析为对应的整型索引
 static int ComponentIndex(const YAML::Node& n, int def)
 {
     if (!n) return def;
@@ -364,31 +373,91 @@ static int ComponentIndex(const YAML::Node& n, int def)
     return n.as<int>();
 }
 
+// ----------------------------------------------------------------------------
+// UTF-8 编码转换与文件对话框
+// ----------------------------------------------------------------------------
+// 使用 Win32 API 将 UTF-16 宽字符串转换为 UTF-8 编码字符串
+static std::string SimWideToUtf8(const std::wstring& ws)
+{
+    if (ws.empty()) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), (int)ws.size(), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out((size_t)n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), (int)ws.size(), out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+// 使用 Win32 API 将 UTF-8 字符串转换为 UTF-16 宽字符串
+static std::wstring SimUtf8ToWide(const std::string& s)
+{
+    if (s.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), out.data(), n);
+    return out;
+}
+
+static fs::path SimPath(const std::string& utf8)
+{
+    return fs::path(SimUtf8ToWide(utf8));
+}
+
+static std::string SimPathUtf8(const fs::path& p)
+{
+    return SimWideToUtf8(p.wstring());
+}
+
+// 弹出 Windows 原生打开文件对话框并返回选中文件的 UTF-8 路径
 static std::string BrowseFile(const char* filter)
 {
-    char file[MAX_PATH] = {};
-    OPENFILENAMEA ofn{};
+    std::vector<wchar_t> wideFilter;
+    const char* src = filter ? filter : "All Files (*.*)\0*.*\0";
+    // OPENFILENAMEW 过滤器要求双空字符结尾，按段转宽字符后逐一补零
+    while (*src)
+    {
+        const std::wstring seg = SimUtf8ToWide(src);
+        wideFilter.insert(wideFilter.end(), seg.begin(), seg.end());
+        wideFilter.push_back(L'\0');
+        src += std::strlen(src) + 1;
+    }
+    wideFilter.push_back(L'\0');
+
+    wchar_t file[4096] = {};
+    OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = GetActiveWindow();
-    ofn.lpstrFilter = filter;
+    ofn.lpstrFilter = wideFilter.data();
     ofn.lpstrFile = file;
-    ofn.nMaxFile = MAX_PATH;
+    ofn.nMaxFile = (DWORD)(sizeof(file) / sizeof(file[0]));
+    // 设置 OFN_NOCHANGEDIR 防止系统对话框改变进程当前工作目录
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    if (GetOpenFileNameA(&ofn)) return std::string(file);
+    if (GetOpenFileNameW(&ofn)) return SimWideToUtf8(file);
     return {};
 }
 
+// ----------------------------------------------------------------------------
+// YAML 配置文件加载与校验
+// ----------------------------------------------------------------------------
+// 从 YAML 文件解析仿真参数、流体调参及指令映射，失败时写入错误信息
 static bool LoadConfig(const std::string& path, std::string& err)
 {
     YAML::Node root;
-    try { root = YAML::LoadFile(path); }
+    try
+    {
+        // 先转为宽字符路径构造 ifstream，确保包含中文的目录也能正常打开
+        std::ifstream fin(fs::path(SimUtf8ToWide(path)), std::ios::binary);
+        if (!fin) { err = "无法打开配置文件: " + path; return false; }
+        root = YAML::Load(fin);
+    }
     catch (const std::exception& e) { err = std::string("配置读取失败: ") + e.what(); return false; }
 
-    const fs::path base = fs::path(path).parent_path();
+    const fs::path base = fs::path(SimUtf8ToWide(path)).parent_path();
+    // 相对 model 路径基于配置文件所在目录解析并做词法路径归一化
     auto resolve = [&](const std::string& p) {
-        fs::path q = fs::u8path(p);
+        fs::path q = fs::path(SimUtf8ToWide(p));
         if (q.is_relative()) q = base / q;
-        return q.lexically_normal().string();
+        return SimWideToUtf8(q.lexically_normal().wstring());
     };
 
     Str(root["model"], g_cfg.model);
@@ -423,7 +492,7 @@ static bool LoadConfig(const std::string& path, std::string& err)
         g_cfg.tuneTrimFx = Num(tn["trim_fx"], g_cfg.tuneTrimFx);
         g_cfg.tuneTrimFy = Num(tn["trim_fy"], g_cfg.tuneTrimFy);
         g_cfg.tunePropSpeed = Num(tn["prop_speed"], g_cfg.tunePropSpeed);
-        // 每自由度 3 个增益：支持 [x,y,z] 数组，也兼容旧的单个标量（三轴同值）
+        // 支持三元素数组或单标量广播两种方式配置闭环三轴 PID 增益
         const auto load3 = [&](const char* key, double (&dst)[3]) {
             const YAML::Node n = tn[key];
             if (!n) return;
@@ -474,6 +543,7 @@ static bool LoadConfig(const std::string& path, std::string& err)
             b.clampMin = Num(c["clamp_min"], -1e9);
             b.clampMax = Num(c["clamp_max"], 1e9);
             b.tau = Num(c["tau"], 0.0);
+            // 校验指令目标类型必须为 body_wrench、actuator 或 joint_torque
             if (b.kind != "body_wrench" && b.kind != "actuator" && b.kind != "joint_torque")
             {
                 err = "未知 command kind: " + b.kind;
@@ -513,6 +583,10 @@ static bool LoadConfig(const std::string& path, std::string& err)
     return true;
 }
 
+// ----------------------------------------------------------------------------
+// 配置绑定解析与协议构造
+// ----------------------------------------------------------------------------
+// 将命令与传感器配置名称解析为 MuJoCo 对象索引并校验分量范围
 static bool ResolveBindings(std::string& err)
 {
     for (auto& b : g_cfg.commands)
@@ -555,12 +629,9 @@ static bool ResolveBindings(std::string& err)
     return true;
 }
 
+// 构建内置硬编码通信协议收发帧结构并校验各帧固定字节总长度
 static bool BuildHardcodedProtocol(std::string& err)
 {
-    // 要求的数据帧（硬编码，不再读 .protocol）：
-    // TX Motion : FA AF | X,Y,Z,RX,RY,RZ,Angle (7×f32 LE) | xor8 | FB BF = 33 B
-    // TX Param  : FA AF 5A A5 | 12 组增益 × X/Y/Z (36×f32 LE) | xor8 | FB BF = 151 B
-    // RX Sensor : FA AF | 03 | Depth,Temperature (2×f32 LE) | xor8 | FB BF = 14 B
     g_pm = proto::Model{};
     g_txFrames.clear();
     g_rxFrames.clear();
@@ -601,21 +672,19 @@ static bool BuildHardcodedProtocol(std::string& err)
     motion.name = "Motion";
     motion.dir = "TX";
     motion.fields.push_back(fixed("header", { 250, 175 }));
-    motion.fields.push_back(fixed("cmd", {}));   // 0 字节 fixed 字段
+    motion.fields.push_back(fixed("cmd", {}));
     for (const char* n : { "X", "Y", "Z", "RX", "RY", "RZ" })
         motion.fields.push_back(runtime(n, "Motion"));
     motion.fields.push_back(runtime("Angle", "Servo"));
     addChecksum(motion);
     motion.fields.push_back(fixed("tail", { 251, 191 }));
 
-    // 闭环参数帧：单独一帧，避免改动 Motion 帧长度/兼容性
     proto::Frame param;
     param.name = "Param";
     param.dir = "TX";
     param.fields.push_back(fixed("header", { 250, 175 }));
     param.fields.push_back(fixed("cmd", { 90, 165 }));
     {
-        // 12 组增益 × 3 轴 = 36 个字段（每自由度独立）
         static const char* const gainBase[12] = {
             "PosKp", "PosKi", "PosKd", "VelKp", "VelKi", "VelKd",
             "AttKp", "AttKi", "AttKd", "RateKp", "RateKi", "RateKd" };
@@ -664,13 +733,12 @@ static bool BuildHardcodedProtocol(std::string& err)
     g_pm.Frames().push_back(param);
     g_pm.Frames().push_back(sensor);
     g_pm.Frames().push_back(ins);
-    // Param 放在 Motion 前：两者锚点都以 FA AF 开头，Param 多 2 字节 cmd=5A A5，
-    // 先匹配更长的锚点才能把两帧区分开。
     g_txFrames.push_back(param);
     g_txFrames.push_back(motion);
     g_rxFrames.push_back(sensor);
     g_rxFrames.push_back(ins);
 
+    // 严格校验四类硬编码协议帧总长度防止收发字节布局错位
     if (proto::Model::FrameSize(motion) != 33 || proto::Model::FrameSize(param) != 151 ||
         proto::Model::FrameSize(sensor) != 14 ||
         proto::Model::FrameSize(ins) != 62)
@@ -681,6 +749,10 @@ static bool BuildHardcodedProtocol(std::string& err)
     return true;
 }
 
+// ----------------------------------------------------------------------------
+// 模型加载与姿态数学转换
+// ----------------------------------------------------------------------------
+// 加载 MuJoCo XML 模型并初始化仿真状态、流体参数及 fpv 固定视角
 static bool LoadModel(std::string& err)
 {
     char mjErr[2000] = { 0 };
@@ -694,9 +766,8 @@ static bool LoadModel(std::string& err)
     if (g_cfg.viscosity > 0.0) g_m->opt.viscosity = g_cfg.viscosity;
     g_d = mj_makeData(g_m);
     mj_resetDataKeyframe(g_m, g_d, 0);
-    g_closedLoop = false;   // 重新加载模型后回到开环，需要时再点闭环
+    g_closedLoop = false;
     g_clTargetSet = false;
-    // 默认用舱内前视相机；Camera 面板里可以切回外部自由视角
     {
         const int cid = mj_name2id(g_m, mjOBJ_CAMERA, "fpv");
         if (cid >= 0)
@@ -708,15 +779,12 @@ static bool LoadModel(std::string& err)
     return true;
 }
 
-// --------------------------------------------------------------------------
-// 物理
-// --------------------------------------------------------------------------
 static double Clamp(double v, double lo, double hi)
 {
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
-// 四元数 ↔ RPY（度，ZYX 顺序，与 INS 姿态一致）
+// 将 wxyz 四元数转换为角度制 RPY 欧拉角并对俯仰项做反正弦限幅
 static void QuatToRpyDeg(const double q[4], double rpy[3])
 {
     rpy[0] = std::atan2(2.0 * (q[0] * q[1] + q[2] * q[3]), 1.0 - 2.0 * (q[1] * q[1] + q[2] * q[2])) * 57.295779513;
@@ -724,6 +792,7 @@ static void QuatToRpyDeg(const double q[4], double rpy[3])
     rpy[2] = std::atan2(2.0 * (q[0] * q[3] + q[1] * q[2]), 1.0 - 2.0 * (q[2] * q[2] + q[3] * q[3])) * 57.295779513;
 }
 
+// 由角度制 RPY 欧拉角按半角三角函数合成为 wxyz 四元数
 static void QuatFromRpyDeg(double q[4], const double rpy[3])
 {
     const double r = rpy[0] * 0.017453292519943295 * 0.5;
@@ -738,7 +807,10 @@ static void QuatFromRpyDeg(double q[4], const double rpy[3])
     q[3] = cr * cp * sy - sr * sp * cy;
 }
 
-// 闭环：把当前机器人位置/姿态记为目标，并清空 PID 状态
+// ----------------------------------------------------------------------------
+// 闭环目标重置与指令施加
+// ----------------------------------------------------------------------------
+// 采样 robot 刚体当前位姿为闭环目标并清零四组串级 PID 状态
 static void ResetClosedLoopTarget()
 {
     if (!g_m || !g_d) return;
@@ -757,14 +829,16 @@ static void ResetClosedLoopTarget()
     g_clTargetSet = true;
 }
 
+// 同步控制指令与 PID 参数并按当前控制模式向仿真施加广义力
 static void ApplyCommands(double dt)
 {
     std::map<std::string, double> values;
+    // 在锁作用域内拷贝指令映射表快照以便后续无锁读取各通道值
     {
         std::lock_guard<std::mutex> lk(g_valMx);
         values = g_cmdValues;
     }
-    // 主机下发的闭环增益（Param.*）：每自由度独立，0 表示不覆盖，沿用仿真器面板/本地配置
+    // 从 Param 指令同步闭环 PID 增益并按正值与上限数组过滤无效配置
     {
         static const char* const gainBase[12] = {
             "PosKp", "PosKi", "PosKd", "VelKp", "VelKi", "VelKd",
@@ -786,25 +860,21 @@ static void ApplyCommands(double dt)
                     dst[g][a] = it->second;
             }
     }
-    // 每步重建广义力（qfrc_applied 不会自动清零）
     mju_zero(g_d->qfrc_applied, (int)g_m->nv);
 
-    // body_wrench 的配置按“机体系”理解（X 前 / Y 左 / Z 上，RX/RY/RZ 绕机体轴）。
-    // 力作用在 body 质心（mj_applyFT 的 point=COM）→ 纯平移，不会因为质心偏移产生额外力矩。
     struct Wrench { double f[3] = { 0, 0, 0 }; double t[3] = { 0, 0, 0 }; };
     std::map<int, Wrench> wrenches;
 
-    // 归一化速度指令：把 Motion.X/Y/Z/RX/RY/RZ 当机体速度（-1..1）×最大速度，
-    // 用 P 控制算出需要的力/力矩（而不是直接当力用）。
     double vb[3] = { 0, 0, 0 }, wb[3] = { 0, 0, 0 };
+    // 开启速度控制时将 robot 世界速度经旋转矩阵转置投影到体坐标系
     if (g_cfg.velocityControl)
     {
         const int root = mj_name2id(g_m, mjOBJ_BODY, "robot");
         if (root >= 0)
         {
             double vel[6] = { 0, 0, 0, 0, 0, 0 };
-            mj_objectVelocity(g_m, g_d, mjOBJ_BODY, root, vel, 0);   // 世界系
-            const double* R = g_d->xmat + 9 * root;                  // body -> world
+            mj_objectVelocity(g_m, g_d, mjOBJ_BODY, root, vel, 0);
+            const double* R = g_d->xmat + 9 * root;
             for (int i = 0; i < 3; ++i)
             {
                 vb[i] = R[0 * 3 + i] * vel[3] + R[1 * 3 + i] * vel[4] + R[2 * 3 + i] * vel[5];
@@ -817,7 +887,7 @@ static void ApplyCommands(double dt)
     {
         const auto it = values.find(b.from);
         const double raw = (it == values.end()) ? 0.0 : it->second;
-        // 平移闭环启用时，接管 X/Y/Z，忽略手动/宿主的平移指令（旋转和夹爪照常）
+        // 闭环控制激活时跳过 Motion 帧下发的开环刚体六维力矩指令
         if (g_closedLoop.load() && b.kind == "body_wrench" && b.from.rfind("Motion.", 0) == 0 &&
             b.component >= 0 && b.component < 6)
             continue;
@@ -835,6 +905,7 @@ static void ApplyCommands(double dt)
                 target = g_cfg.angularGain * (cmd * g_cfg.maxAngularSpeed - wb[b.component - 3]);
             target = Clamp(target, b.clampMin, b.clampMax);
         }
+        // 配置了时间常数 tau 时对目标控制量执行一阶指数平滑滤波
         if (b.tau > 0.0 && dt > 0.0)
             b.applied += (target - b.applied) * std::min(1.0, dt / b.tau);
         else
@@ -863,19 +934,17 @@ static void ApplyCommands(double dt)
         }
     }
 
+    // 叠加纵横向推力对偏航的配平补偿后绕子树质心向世界系施加力矩
     for (auto& kv : wrenches)
     {
         const int id = kv.first;
         Wrench& w = kv.second;
-        // 偏航微调配平（默认 0；由浮心前后位置做物理配平，这里留作面板微调）
         w.t[2] += g_cfg.tuneTrimFx * w.f[0] + g_cfg.tuneTrimFy * w.f[1];
         (void)dt;
         const double* q = g_d->xquat + 4 * id;
         double fw[3] = { 0, 0, 0 }, tw[3] = { 0, 0, 0 };
-        mju_rotVecQuat(fw, w.f, q);   // 机体系 → 世界系
+        mju_rotVecQuat(fw, w.f, q);
         mju_rotVecQuat(tw, w.t, q);
-        // 自由关节的广义力参考点是“该 body 的子树质心”，不是 body 自身惯性系原点，
-        // 也不是整个场景的质心（场景里还有球、T 管，会把作用点拉偏 → 产生假力矩）。
         double comW[3] = { 0, 0, 0 };
         double mtot = 0;
         for (int b = 1; b < g_m->nbody; ++b)
@@ -896,16 +965,13 @@ static void ApplyCommands(double dt)
         mj_applyFT(g_m, g_d, fw, tw, comW, id, g_d->qfrc_applied);
     }
 
-    // 闭环（平移 + 姿态）：位置/姿态外环 P → 期望速度/角速度，速度/角速度内环 PID → 力/力矩。
-    // 作用在机器人子树质心（和 body_wrench 一致），并限幅避免猛冲。
+    // 闭环模式下按摇杆期望速度积分更新世界位置与四元数姿态目标
     if (g_closedLoop.load())
     {
         const int root = mj_name2id(g_m, mjOBJ_BODY, "robot");
         if (root >= 0)
         {
-            constexpr double JOG = 5.0;   // 目标递增/速度限幅 5 倍
-            // 闭环时 X/Y/Z、RX/RY/RZ 是“目标增量”：摇杆按住多久，目标就按速度/角速度走多远；
-            // 松手后目标停住，由位置/姿态环跟随。方向与手动指令一致。
+            constexpr double JOG = 5.0;
             {
                 const auto cmd = [&](const char* key) {
                     const auto it = values.find(key);
@@ -913,7 +979,7 @@ static void ApplyCommands(double dt)
                 };
                 const double* R0 = g_d->xmat + 9 * root;
                 const double vmax = std::max(0.05, g_cfg.maxLinearSpeed * JOG);
-                // 手动映射：X->机体系 -Y，Y->+X，Z->-Z（正 Z 向下）
+                // 按体轴系约定映射 Motion 摇杆轴向并以 JOG 倍率放大目标速度
                 const double vb[3] = {
                     cmd("Motion.Y") * vmax,
                     -cmd("Motion.X") * vmax,
@@ -924,7 +990,6 @@ static void ApplyCommands(double dt)
                     g_clTargetWorld[k] += vw * dt;
                 }
                 const double wmax = std::max(0.05, g_cfg.maxAngularSpeed * JOG);
-                // 手动映射：RX->机体系 Y，RY->X，RZ->-Z
                 const double wb[3] = {
                     cmd("Motion.RY") * wmax,
                     cmd("Motion.RX") * wmax,
@@ -936,7 +1001,7 @@ static void ApplyCommands(double dt)
                     double dq[4] = { 1, 0, 0, 0 };
                     mju_axisAngle2Quat(dq, axis, wn * dt);
                     double qn[4];
-                    mju_mulQuat(qn, g_clQuatTarget, dq);   // 机体系增量，后乘
+                    mju_mulQuat(qn, g_clQuatTarget, dq);
                     for (int k = 0; k < 4; ++k) g_clQuatTarget[k] = qn[k];
                     QuatToRpyDeg(g_clQuatTarget, g_clTargetRpy);
                 }
@@ -944,9 +1009,10 @@ static void ApplyCommands(double dt)
             const double p[3] = {
                 g_d->xpos[3 * root], g_d->xpos[3 * root + 1], g_d->xpos[3 * root + 2] };
             double vel[6] = { 0 };
-            mj_objectVelocity(g_m, g_d, mjOBJ_BODY, root, vel, 0);   // 世界系
+            mj_objectVelocity(g_m, g_d, mjOBJ_BODY, root, vel, 0);
             const double vmax = std::max(0.05, g_cfg.maxLinearSpeed * JOG);
             double fw[3] = { 0, 0, 0 };
+            // 三轴串级位置与速度 PID 计算世界系期望推力并限制积分与输出幅值
             for (int k = 0; k < 3; ++k)
             {
                 const double ep = g_clTargetWorld[k] - p[k];
@@ -974,9 +1040,9 @@ static void ApplyCommands(double dt)
                 fw[k] = Clamp(g_cfg.tuneClVelKp[k] * ev + g_cfg.tuneClVelKi[k] * s.i +
                               g_cfg.tuneClVelKd[k] * d, -1200.0, 1200.0);
             }
-            // 机器人子树质心
             double comW[3] = { 0, 0, 0 };
             double mtot = 0;
+            // 累加 robot 子树内有效质量刚体的质心以确定闭环推力等效作用点
             for (int b = 1; b < g_m->nbody; ++b)
             {
                 bool inSubtree = false;
@@ -993,13 +1059,14 @@ static void ApplyCommands(double dt)
             else
                 for (int k = 0; k < 3; ++k) comW[k] = p[k];
 
-            // 姿态闭环：四元数误差 → 机体系旋转矢量 → 期望角速度 → 角速度 PID → 力矩
+            // 姿态双环 PID 控制：外环由四元数误差求目标角速度，内环输出本体系力矩
             double tw[3] = { 0, 0, 0 };
             {
                 const double* qc = g_d->xquat + 4 * root;
                 const double qinv[4] = { qc[0], -qc[1], -qc[2], -qc[3] };
                 double qerr[4];
                 mju_mulQuat(qerr, qinv, g_clQuatTarget);
+                // 强制四元数误差实部非负，取最短旋转路径避免大角度翻转
                 if (qerr[0] < 0)
                     for (int k = 0; k < 4; ++k) qerr[k] = -qerr[k];
                 const double w = Clamp(qerr[0], -1.0, 1.0);
@@ -1008,7 +1075,7 @@ static void ApplyCommands(double dt)
                 double errBody[3] = { 0, 0, 0 };
                 if (sn > 1e-9)
                     for (int k = 0; k < 3; ++k) errBody[k] = qerr[k + 1] / sn * ang;
-                // 当前角速度（世界系 → 机体系）
+                // 用旋转矩阵转置将世界系角速度投影至本体系，匹配内环误差坐标系
                 const double* R = g_d->xmat + 9 * root;
                 double wb[3] = { 0, 0, 0 };
                 for (int i = 0; i < 3; ++i)
@@ -1047,16 +1114,13 @@ static void ApplyCommands(double dt)
         }
     }
 
-    // 浮力：MuJoCo 的流体模型只有附加质量/阻力，没有阿基米德浮力，这里补一个向上力。
-    // factor=1 时正好抵消总重力（零浮力）；作用点在浮心，浮心高于重心 → 姿态自稳。
+    // 统计 robot 子树总质量并按浮力系数施加竖直向上浮力于世界系浮心
     if (g_cfg.buoyFactor > 0.0)
     {
         const int rootBody = mj_name2id(g_m, mjOBJ_BODY, "robot");
         if (rootBody >= 0)
         {
             const double g = std::max(0.0, -g_m->opt.gravity[2]);
-            // 只按机器人自身子树的质量算浮力：场景里还有球、T 管等动态体，
-            // 用 mj_getTotalmass 会把它们的重量算进浮力，导致机器人越漂越浮。
             double robotMass = 0.0;
             for (int b = 1; b < g_m->nbody; ++b)
             {
@@ -1075,17 +1139,16 @@ static void ApplyCommands(double dt)
             const double T[3] = { 0.0, 0.0, 0.0 };
             mj_applyFT(g_m, g_d, F, T, cbWorld, rootBody, g_d->qfrc_applied);
 
-            // 自动保持水平：没有给 RX/RY 指令时，用 PD 把机体的 z 轴拉回世界竖直方向，
-            // 同时阻尼角速度。这样 X/Y/Z 只产生平移，不会因为水动力/结构耦合越转越歪。
             const auto val = [&](const char* k) {
                 const auto it = values.find(k);
                 return it == values.end() ? 0.0 : it->second;
             };
+            // 开环且无俯仰横滚指令时，围绕全机总质心施加自稳扶正力矩与偏航阻尼
             if (!g_closedLoop.load() &&
                 std::fabs(val("Motion.RX")) < 0.05 && std::fabs(val("Motion.RY")) < 0.05)
             {
-                const double* R = g_d->xmat + 9 * rootBody;   // body -> world
-                const double up[3] = { R[2], R[5], R[8] };    // 机体 z 轴在世界系
+                const double* R = g_d->xmat + 9 * rootBody;
+                const double up[3] = { R[2], R[5], R[8] };
                 double vel[6] = { 0 };
                 mj_objectVelocity(g_m, g_d, mjOBJ_BODY, rootBody, vel, 0);
                 const double kp = g_cfg.tuneLevelKp, kd = g_cfg.tuneLevelKd;
@@ -1100,7 +1163,6 @@ static void ApplyCommands(double dt)
                 }
                 if (mtot > 0)
                     for (int k = 0; k < 3; ++k) comW[k] /= mtot;
-                // 偏航只保留水阻阻尼，不做位置回正（已由浮心前后位置物理配平）。
                 const double yawT = -g_cfg.tuneYawDamp * vel[2];
                 const double T2[3] = {
                     kp * up[1] - kd * vel[0],
@@ -1111,8 +1173,7 @@ static void ApplyCommands(double dt)
         }
     }
 
-    // 水环境耦合：机器人游动时带动周围水体，附近的可动物体（球、T 管）会被水流推着走。
-    // 简化模型：影响半径内的水速 = 机器人速度 × 距离权重，物体受到线性拖曳力。
+    // 机器人移动时对半径 1.5m 内非自身刚体施加按距离平方衰减的流场拖曳力
     {
         const int rb = mj_name2id(g_m, mjOBJ_BODY, "robot");
         if (rb >= 0)
@@ -1123,7 +1184,7 @@ static void ApplyCommands(double dt)
             const double sp2 = vx * vx + vy * vy + vz * vz;
             if (sp2 > 0.0004)
             {
-                const double R = 1.5;   // 影响半径（米）
+                const double R = 1.5;
                 for (int b = 1; b < g_m->nbody; ++b)
                 {
                     if (b == rb) continue;
@@ -1153,7 +1214,7 @@ static void ApplyCommands(double dt)
         }
     }
 
-    // 推进器桨叶：按对应的归一化推力给一个角速度（纯视觉，转速伺服）
+    // 按平动与偏航指令估算侧推及垂推转速，直接写入对应推进器关节速度
     {
         const auto val = [&](const char* k) {
             const auto it = values.find(k);
@@ -1168,10 +1229,8 @@ static void ApplyCommands(double dt)
             const int j = mj_name2id(g_m, mjOBJ_JOINT, joint);
             if (j < 0) return;
             const int dof = g_m->jnt_dofadr[j];
-            // 直接设角速度（纯视觉）：不走力矩伺服，避免桨叶反扭矩影响机身航向
             g_d->qvel[dof] = target;
         };
-        // 左右/上下桨叶反向对转，抵消桨叶反扭矩，避免推力变化时被"拧"得偏航
         spin("cetuiyoushang_joint", wSide);
         spin("cetuiyouxia_joint", wSide);
         spin("cetuizuoshang_joint", -wSide);
@@ -1181,6 +1240,10 @@ static void ApplyCommands(double dt)
     }
 }
 
+// ----------------------------------------------------------------------------
+// 传感器采集与仿真步进
+// ----------------------------------------------------------------------------
+// 将四元数转换为指定轴的欧拉角弧度值，支持滚转、俯仰与偏航
 static double QuatToEuler(const mjtNum* q, const std::string& which)
 {
     const double w = q[0], x = q[1], y = q[2], z = q[3];
@@ -1193,6 +1256,7 @@ static double QuatToEuler(const mjtNum* q, const std::string& which)
     return 0.0;
 }
 
+// 遍历配置采集刚体、关节与内置传感器数据并经缩放偏移更新缓存
 static void UpdateSensors()
 {
     std::map<std::string, double> out;
@@ -1247,7 +1311,7 @@ static void UpdateSensors()
         out[s.to] = v * s.scale + s.offset;
     }
 
-    // INS 帧：时间戳 + 四元数 + 位置 + 速度 + 角速度（世界系）
+    // 额外导出 robot 刚体的 INS 时间戳、位姿四元数及线角速度字段
     {
         const int rb = mj_name2id(g_m, mjOBJ_BODY, "robot");
         if (rb >= 0)
@@ -1266,10 +1330,12 @@ static void UpdateSensors()
         }
     }
 
+    // 加锁并用 swap 交换更新全局传感器表，避免在采样过程中长期持锁
     std::lock_guard<std::mutex> lk(g_valMx);
     g_sensorValues.swap(out);
 }
 
+// 施加本步控制外力、推进一帧 MuJoCo 仿真并刷新传感器输出
 static void StepOnce()
 {
     ApplyCommands(g_m->opt.timestep);
@@ -1277,9 +1343,10 @@ static void StepOnce()
     UpdateSensors();
 }
 
-// --------------------------------------------------------------------------
-// 网络
-// --------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// 网络通信与协议收发
+// ----------------------------------------------------------------------------
+// 初始化 Winsock 并创建绑定本地回环端口的非阻塞 TCP 或 UDP 套接字
 static bool OpenSocket(std::string& err)
 {
     WSADATA wsa{};
@@ -1295,7 +1362,6 @@ static bool OpenSocket(std::string& err)
     sockaddr_in local{};
     local.sin_family = AF_INET;
     local.sin_port = htons((u_short)g_cfg.port);
-    // 固定只监听回环地址（127.0.0.1），不对外网卡开放
     local.sin_addr.s_addr = inet_addr("127.0.0.1");
     if (bind(g_sock, (sockaddr*)&local, sizeof(local)) == SOCKET_ERROR)
     {
@@ -1310,6 +1376,7 @@ static bool OpenSocket(std::string& err)
     return true;
 }
 
+// 针对非阻塞 TCP 套接字在 200ms 超时内循环发完缓冲区全部字节
 static bool SendAllTcp(SOCKET s, const uint8_t* data, int size)
 {
     int off = 0;
@@ -1325,6 +1392,7 @@ static bool SendAllTcp(SOCKET s, const uint8_t* data, int size)
     return true;
 }
 
+// 网络主循环，负责收发宿主控制帧并在链路启用时更新全局指令与状态
 static void NetLoop()
 {
     const bool tcp = (g_cfg.transport == "tcp");
@@ -1341,6 +1409,7 @@ static void NetLoop()
     SOCKET client = INVALID_SOCKET;
     auto lastRx = std::chrono::steady_clock::now();
 
+    // 循环从字节流提取并解码协议帧，解码失败时拒收当前帧以重同步
     auto drain = [&]()
     {
         proto::Frame f;
@@ -1361,7 +1430,6 @@ static void NetLoop()
                         now - lastVerbose >= std::chrono::seconds(1))
                     {
                         lastVerbose = now;
-                        // 打印全部控制字段（只打 RX 会误导：图里通常不写 Motion.RX）
                         std::string line;
                         for (const char* k : { "Motion.X", "Motion.Y", "Motion.Z",
                                                "Motion.RX", "Motion.RY", "Motion.RZ", "Motion.Angle" })
@@ -1369,12 +1437,13 @@ static void NetLoop()
                             const auto it = vals.find(k);
                             char buf[64] = {};
                             std::snprintf(buf, sizeof(buf), "%s=%.4f ",
-                                k + 7, it == vals.end() ? 0.0 : it->second);   // 去掉 "Motion." 前缀
+                                k + 7, it == vals.end() ? 0.0 : it->second);
                             line += buf;
                         }
                         Log("cmd %s", line.c_str());
                     }
                 }
+                // 仅在 g_linkEnabled 为真时加锁增量覆盖 g_cmdValues
                 if (g_linkEnabled.load())
                 {
                     std::lock_guard<std::mutex> lk(g_valMx);
@@ -1420,7 +1489,7 @@ static void NetLoop()
                         client = INVALID_SOCKET;
                         Log("宿主断开（TCP）");
                     }
-                    break;   // -1: WSAEWOULDBLOCK 或错误
+                    break;
                 }
             }
         }
@@ -1448,12 +1517,13 @@ static void NetLoop()
 
                 stream.Push(buf.data(), (size_t)n);
                 drain();
+                // UDP 以独立报文收包，每次排空后丢弃残余字节防止跨包拼接错误
                 stream.DropRemainder();
             }
         }
 
         const auto now = std::chrono::steady_clock::now();
-        // 控制链接状态：用户断开时一律“未连接”；UDP 2s 没帧也视为断开
+        // UDP 超时 2 秒无收包即重置对端标记，并结合链路开关刷新连接状态
         {
             std::lock_guard<std::mutex> lk(g_peerMx);
             if (!tcp && g_hasPeer && now - lastRx > std::chrono::seconds(2))
@@ -1493,6 +1563,7 @@ static void NetLoop()
 
                     if (tcp)
                     {
+                        // 启用 tcpSplit 时将编码帧拆成两段间隔 2ms 发送以测试 TCP 拆包处理
                         if (g_cfg.tcpSplit && out.size() > 4)
                         {
                             const size_t half = out.size() / 2;
@@ -1520,14 +1591,16 @@ static void NetLoop()
         closesocket(client);
 }
 
-// --------------------------------------------------------------------------
-// 渲染
-// --------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// GLFW 窗口与输入回调
+// ----------------------------------------------------------------------------
+// 处理键盘按键事件，支持全屏切换、暂停、仿真复位及关闭窗口
 static void KeyCB(GLFWwindow* w, int key, int, int act, int)
 {
     if (act != GLFW_PRESS) return;
     if (key == GLFW_KEY_F11) { ToggleFullscreen(); return; }
     if (key == GLFW_KEY_ESCAPE && g_fullscreen) { ToggleFullscreen(); return; }
+    // ImGui 捕获键盘时屏蔽常规按键，但保留 ESC 键用于关闭窗口
     if (ImGui::GetCurrentContext() && ImGui::GetIO().WantCaptureKeyboard && key != GLFW_KEY_ESCAPE)
         return;
     if (key == GLFW_KEY_SPACE) g_paused = !g_paused;
@@ -1535,6 +1608,7 @@ static void KeyCB(GLFWwindow* w, int key, int, int act, int)
     {
         if (g_m && g_d)
         {
+            // 按 Backspace 将 MuJoCo 复位到关键帧 0 并同步重置闭环目标
             mj_resetDataKeyframe(g_m, g_d, 0);
             if (g_closedLoop.load()) ResetClosedLoopTarget();
         }
@@ -1548,12 +1622,14 @@ static void ButtonCB(GLFWwindow*, int button, int act, int)
     else if (act == GLFW_RELEASE) g_button = -1;
 }
 
+// 响应鼠标拖拽以旋转或平移 MuJoCo 相机视角
 static void CursorCB(GLFWwindow*, double x, double y)
 {
     const double dx = x - g_lastX;
     const double dy = y - g_lastY;
     g_lastX = x;
     g_lastY = y;
+    // 鼠标悬停于 ImGui 界面上方时屏蔽三维视角拖拽
     if (ImGui::GetCurrentContext() && ImGui::GetIO().WantCaptureMouse)
         return;
     if (g_button == GLFW_MOUSE_BUTTON_LEFT && g_m)
@@ -1576,44 +1652,54 @@ static void ScrollCB(GLFWwindow*, double, double yoff)
         mjv_moveCamera(g_m, mjMOUSE_ZOOM, 0.0, -0.05 * yoff, &g_cam);
 }
 
+// ----------------------------------------------------------------------------
+// 路径探测与仿真生命周期管理
+// ----------------------------------------------------------------------------
+// 获取当前可执行文件所在目录的 UTF-8 编码路径
 static std::string ExeDir()
 {
-    char buf[MAX_PATH] = {};
-    GetModuleFileNameA(nullptr, buf, MAX_PATH);
-    return fs::path(buf).parent_path().string();
+    // 通过宽字符 Win32 API 获取模块路径并转为 UTF-8 以兼容中文目录
+    wchar_t buf[4096] = {};
+    const DWORD n = GetModuleFileNameW(nullptr, buf, (DWORD)(sizeof(buf) / sizeof(buf[0])));
+    if (n == 0) return {};
+    return SimWideToUtf8(fs::path(std::wstring(buf, n)).parent_path().wstring());
 }
 
+// 按工作目录与可执行文件多级上级目录顺序查找默认配置文件路径
 static std::string DefaultConfigPath()
 {
-    const fs::path exe = fs::path(ExeDir());
+    const fs::path exe = fs::path(SimUtf8ToWide(ExeDir()));
     const fs::path candidates[] = {
-        fs::current_path() / "rov_simulator.yaml",
-        exe / "rov_simulator.yaml",
-        exe / ".." / ".." / "rov_simulator.yaml",
-        exe / ".." / ".." / ".." / "rov_simulator.yaml",
+        fs::current_path() / L"rov_simulator.yaml",
+        exe / L"rov_simulator.yaml",
+        exe / L".." / L".." / L"rov_simulator.yaml",
+        exe / L".." / L".." / L".." / L"rov_simulator.yaml",
     };
     for (const auto& p : candidates)
     {
         std::error_code ec;
         if (fs::is_regular_file(p, ec))
-            return p.lexically_normal().string();
+            return SimWideToUtf8(p.lexically_normal().wstring());
     }
-    return (exe / "rov_simulator.yaml").string();
+    // 所有候选路径均不存在时回退至可执行文件同级目录
+    return SimPathUtf8((exe / L"rov_simulator.yaml").lexically_normal());
 }
 
-// 协议固定：优先用工具目录里的 ROV.protocol，其次回退到仓库 asset
 static void StopSim();
 
+// 停止旧仿真并加载模型、网络协议与渲染上下文后启动新仿真
 static bool StartSim(std::string& err)
 {
+    // 启动前先停止旧仿真，确保释放既有线程、套接字与 MuJoCo 资源
     StopSim();
 
     g_cfg.model = [&]
     {
-        fs::path p = fs::u8path(g_uiModel);
+        // 相对模型路径基于当前配置文件所在目录进行解析
+        fs::path p = SimPath(g_uiModel);
         if (!p.is_absolute())
-            p = fs::path(g_uiConfigPath).parent_path() / p;
-        return p.lexically_normal().string();
+            p = SimPath(g_uiConfigPath).parent_path() / p;
+        return SimPathUtf8(p.lexically_normal());
     }();
     g_cfg.bindHost = "127.0.0.1";
     g_cfg.port = g_uiPort;
@@ -1641,8 +1727,8 @@ static bool StartSim(std::string& err)
     g_cam.distance = 20.0;
     g_cam.azimuth = 135.0;
     g_cam.elevation = -30.0;
-    // 默认切到舱内前视相机
     {
+        // 若模型存在名为 fpv 的相机则切换为第一人称固定视角
         const int cid = mj_name2id(g_m, mjOBJ_CAMERA, "fpv");
         if (cid >= 0)
         {
@@ -1653,6 +1739,7 @@ static bool StartSim(std::string& err)
     mjv_defaultOption(&g_opt);
     mjv_defaultScene(&g_scn);
     mjr_defaultContext(&g_con);
+    // 初始化 MuJoCo 场景与渲染上下文并逐一上传模型纹理
     mjv_makeScene(g_m, &g_scn, 2000);
     mjr_makeContext(g_m, &g_con, mjFONTSCALE_150);
     for (int i = 0; i < g_m->ntex; ++i)
@@ -1660,19 +1747,21 @@ static bool StartSim(std::string& err)
 
     g_simRunning = true;
     g_uiMessage.clear();
-    Log("仿真已启动: model=%s  %s:%d", fs::path(g_cfg.model).filename().string().c_str(),
+    Log("仿真已启动: model=%s  %s:%d", SimPathUtf8(SimPath(g_cfg.model).filename()).c_str(),
         g_cfg.transport.c_str(), g_cfg.port);
     Log("监听 %s 0.0.0.0:%d", g_cfg.transport.c_str(), g_cfg.port);
     Log("协议 ROV.protocol: TX %d 帧 / RX %d 帧", (int)g_txFrames.size(), (int)g_rxFrames.size());
     return true;
 }
 
+// 安全停止网络线程、关闭套接字并逆序释放渲染与 MuJoCo 资源
 static void StopSim()
 {
     if (!g_simRunning)
         return;
     g_run = false;
     g_peerConnected = false;
+    // 先停用运行标志并等待网络线程退出，再关闭 socket 与清理 Winsock
     if (g_netThread.joinable())
         g_netThread.join();
     if (g_sock != INVALID_SOCKET)
@@ -1681,6 +1770,7 @@ static void StopSim()
         g_sock = INVALID_SOCKET;
         WSACleanup();
     }
+    // 按渲染上下文、场景、仿真数据与模型的依赖顺序逐级销毁资源
     mjr_freeContext(&g_con);
     mjv_freeScene(&g_scn);
     if (g_d) { mj_deleteData(g_d); g_d = nullptr; }
@@ -1688,21 +1778,31 @@ static void StopSim()
     g_simRunning = false;
 }
 
+// ----------------------------------------------------------------------------
+// 配置文件持久化
+// ----------------------------------------------------------------------------
+// 将当前界面参数、浮力与闭环控制调参合并写回 YAML 配置文件
 static bool SaveConfig(std::string& err)
 {
+    // 将绝对模型路径转为相对配置文件目录的通用路径以增强可移植性
     auto rel = [&](const std::string& s) -> std::string
     {
-        fs::path p = fs::u8path(s);
+        fs::path p = SimPath(s);
         if (!p.is_absolute())
             return s;
         std::error_code ec;
-        const fs::path base = fs::u8path(g_uiConfigPath).parent_path();
+        const fs::path base = SimPath(g_uiConfigPath).parent_path();
         const fs::path r = fs::relative(p, base, ec);
-        return ec ? s : r.generic_string();
+        return ec ? s : SimWideToUtf8(r.generic_wstring());
     };
 
     YAML::Node root;
-    try { root = YAML::LoadFile(g_uiConfigPath); }
+    // 先加载原配置文件保留未覆盖字段，读取或解析失败则新建空映射
+    try
+    {
+        std::ifstream fin(SimPath(g_uiConfigPath), std::ios::binary);
+        root = fin ? YAML::Load(fin) : YAML::Node(YAML::NodeType::Map);
+    }
     catch (...) { root = YAML::Node(YAML::NodeType::Map); }
 
     root["model"] = rel(g_uiModel);
@@ -1743,7 +1843,7 @@ static bool SaveConfig(std::string& err)
         save3("cl_rate_kd", g_cfg.tuneClRateKd);
     }
 
-    std::ofstream out(g_uiConfigPath, std::ios::binary | std::ios::trunc);
+    std::ofstream out(SimPath(g_uiConfigPath), std::ios::binary | std::ios::trunc);
     if (!out)
     {
         err = "无法写入配置: " + g_uiConfigPath;
@@ -1753,6 +1853,10 @@ static bool SaveConfig(std::string& err)
     return true;
 }
 
+// ----------------------------------------------------------------------------
+// OpenGL 离屏帧缓冲管理
+// ----------------------------------------------------------------------------
+// 通过 wglGetProcAddress 动态加载 OpenGL FBO 扩展函数指针
 static bool LoadFboFns()
 {
     auto get = [](const char* n) { return (void*)wglGetProcAddress(n); };
@@ -1772,6 +1876,7 @@ static bool LoadFboFns()
         p_glFramebufferRenderbuffer;
 }
 
+// 释放当前离屏帧缓冲、深度渲染缓冲与颜色纹理对象并重置尺寸
 static void DestroyFbo()
 {
     if (p_glDeleteFramebuffers && g_fbo) p_glDeleteFramebuffers(1, &g_fbo);
@@ -1781,10 +1886,12 @@ static void DestroyFbo()
     g_fboW = g_fboH = 0;
 }
 
+// 按需创建或重建指定尺寸的 RGBA 离屏帧缓冲与 24 位深度缓冲
 static bool EnsureFbo(int w, int h)
 {
     if (w <= 0 || h <= 0)
         return false;
+    // 尺寸未变化且 FBO 已就绪时直接复用现有缓冲避免每帧重建
     if (g_fbo && w == g_fboW && h == g_fboH)
         return true;
     if (!g_fboReady && !LoadFboFns())
@@ -1809,6 +1916,7 @@ static bool EnsureFbo(int w, int h)
     p_glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, g_fboDepth);
     const bool ok = (p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
     p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    // 帧缓冲完整性校验失败时立即销毁半成品资源防止 OpenGL 状态泄漏
     if (!ok)
     {
         DestroyFbo();
@@ -1819,7 +1927,10 @@ static bool EnsureFbo(int w, int h)
     return true;
 }
 
-
+// ----------------------------------------------------------------------------
+// ImGui 设置面板绘制
+// ----------------------------------------------------------------------------
+// 绘制系统状态监视、网络传输参数、仿真频率及启停保存操作面板
 static void DrawSettingsSystemTab()
 {
     const bool linked = g_peerConnected.load();
@@ -1832,7 +1943,7 @@ static void DrawSettingsSystemTab()
     ImGui::Text("TX %lld   RX %lld   FPS %.0f",
         (long long)g_txCount.load(), (long long)g_rxCount.load(), g_fps);
     {
-        // 收到的控制量（判断“帧到了但值是不是 0”）
+        // 读取指令与传感器缓存时加互斥锁 g_valMx 防止与网络线程竞态
         std::lock_guard<std::mutex> lk(g_valMx);
         auto v = [&](const char* k) {
             const auto it = g_cmdValues.find(k);
@@ -1855,7 +1966,7 @@ static void DrawSettingsSystemTab()
     ImGui::TextColored(running ? ImVec4(0.3f, 0.9f, 0.4f, 1.0f) : ImVec4(0.75f, 0.75f, 0.75f, 1.0f),
         running ? "RUNNING" : "STOPPED");
     ImGui::SameLine();
-    ImGui::TextDisabled("%s", fs::path(g_uiConfigPath).filename().string().c_str());
+    ImGui::TextDisabled("%s", SimPathUtf8(SimPath(g_uiConfigPath).filename()).c_str());
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("%s", g_uiConfigPath.c_str());
 
@@ -1910,6 +2021,7 @@ static void DrawSettingsSystemTab()
         row("Listen port");
         ImGui::SetNextItemWidth(110.0f);
         ImGui::InputInt("##port", &g_uiPort);
+        // 将用户输入的监听端口钳位在 1 到 65535 合法范围内
         if (g_uiPort < 1) g_uiPort = 1;
         if (g_uiPort > 65535) g_uiPort = 65535;
 
@@ -1982,9 +2094,11 @@ static void DrawSettingsSystemTab()
 
 }
 
+// 绘制手动推力缩放、螺旋桨转速与姿态自稳辅助参数调节面板
 static void DrawSettingsMotionTab()
 {
     const auto tune = [](const char* label, double& v, float lo, float hi, const char* fmt) {
+        // 由于 ImGui 滑块仅支持 float，在此桥接 double 类型配置字段
         float f = static_cast<float>(v);
         if (ImGui::SliderFloat(label, &f, lo, hi, fmt)) v = static_cast<double>(f);
     };
@@ -2010,6 +2124,10 @@ static void DrawSettingsMotionTab()
     }
 }
 
+// ----------------------------------------------------------------------------
+// 设置子面板渲染
+// ----------------------------------------------------------------------------
+// 绘制浮力设置标签页，支持调节浮力系数与浮心坐标并重置默认值
 static void DrawSettingsBuoyancyTab()
 {
     const auto tune = [](const char* label, double& v, float lo, float hi, const char* fmt) {
@@ -2029,6 +2147,7 @@ static void DrawSettingsBuoyancyTab()
     }
 }
 
+// 绘制相机设置标签页，支持切换机载 FPV 与自由视角及重置相机参数
 static void DrawSettingsCameraTab()
 {
     ImGui::Spacing();
@@ -2087,6 +2206,7 @@ static void DrawSettingsCameraTab()
         g_cam.elevation = -30.0;
     }}
 
+// 绘制设置窗口的标签栏并按选中的标签分发渲染各配置子面板
 static void DrawSettingsContent()
 {
     if (!ImGui::BeginTabBar("##settingsTabs"))
@@ -2098,8 +2218,10 @@ static void DrawSettingsContent()
     ImGui::EndTabBar();
 }
 
-// MuJoCo 的 skybox 在 FBO/反向 Z 路径里没有画出来；这里用深度相等只填背景像素，
-// 补一个天空渐变，不覆盖机器人（机器人深度 > 0，背景深度 = 0）。
+// ----------------------------------------------------------------------------
+// 视口与天空背景渲染
+// ----------------------------------------------------------------------------
+// 使用固定管线绘制全屏渐变天空背景，并在结束后恢复深度与面剔除状态
 static void DrawSkyGradient()
 {
     GLboolean depth = glIsEnabled(GL_DEPTH_TEST);
@@ -2108,6 +2230,7 @@ static void DrawSkyGradient()
     glDisable(GL_LIGHTING);
     glDisable(GL_TEXTURE_2D);
     glDisable(GL_BLEND);
+    // 关闭深度写入并设为 GL_EQUAL，确保背景仅填充未被几何体覆盖的像素
     glDepthFunc(GL_EQUAL);
     glDepthMask(GL_FALSE);
     glMatrixMode(GL_PROJECTION);
@@ -2117,10 +2240,8 @@ static void DrawSkyGradient()
     glPushMatrix();
     glLoadIdentity();
     glBegin(GL_QUADS);
-    // bottom (horizon)
     glColor3f(0.38f, 0.48f, 0.58f); glVertex3f(-1, -1, 0);
     glColor3f(0.38f, 0.48f, 0.58f); glVertex3f(1, -1, 0);
-    // top
     glColor3f(0.08f, 0.13f, 0.22f); glVertex3f(1, 1, 0);
     glColor3f(0.08f, 0.13f, 0.22f); glVertex3f(-1, 1, 0);
     glEnd();
@@ -2134,8 +2255,7 @@ static void DrawSkyGradient()
     if (cull) glEnable(GL_CULL_FACE);
 }
 
-// MuJoCo 的 skybox 在 FBO/反向 Z 路径里没有画出来；这里用深度相等只填背景像素，
-// 补一个天空渐变，不覆盖机器人（机器人深度 > 0，背景深度 = 0）。
+// 渲染 MuJoCo 3D 视口面板，包含离屏纹理回读、水下遮罩、推流与相机交互
 static void DrawViewportPanel()
 {
     ImGui::Begin("Viewport", nullptr, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
@@ -2147,6 +2267,7 @@ static void DrawViewportPanel()
     if (g_simRunning && g_m && g_d)
     {
         int rw = vw, rh = vh;
+        // 将视口尺寸钳位至 MuJoCo 全局离屏缓冲区上限且不小于 16 像素
         if (g_m->vis.global.offwidth > 0) rw = std::min(rw, (int)g_m->vis.global.offwidth);
         if (g_m->vis.global.offheight > 0) rh = std::min(rh, (int)g_m->vis.global.offheight);
         rw = std::max(16, rw);
@@ -2176,15 +2297,15 @@ static void DrawViewportPanel()
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, rw, rh, 0, GL_RGB, GL_UNSIGNED_BYTE, g_viewPix.data());
 
+        // 翻转纵向 UV 坐标以适配 OpenGL 离屏像素自底向上的存储顺序
         ImGui::Image((ImTextureID)(intptr_t)g_viewTex, ImVec2((float)rw, (float)rh),
             ImVec2(0, 1), ImVec2(1, 0));
 
-        // 水下着色：MuJoCo 的水体盒子从内部看是背面（会被剔除），这里在相机低于水面时
-        // 直接给视口叠一层蓝色，模拟“在水里看”的效果。
         {
             const double az = g_cam.azimuth * 3.14159265358979 / 180.0;
             const double el = g_cam.elevation * 3.14159265358979 / 180.0;
             (void)az;
+            // 计算自由或固定相机的世界 Z 坐标，低于水面 0.70 时按深度叠加蓝色遮罩
             double camZ = g_cam.lookat[2] - g_cam.distance * std::sin(el);
             if (g_cam.type == mjCAMERA_FIXED && g_cam.fixedcamid >= 0 && g_cam.fixedcamid < g_m->ncam)
                 camZ = g_d->cam_xpos[3 * g_cam.fixedcamid + 2];
@@ -2199,8 +2320,7 @@ static void DrawViewportPanel()
             }
         }
 
-        // 视频流固定推"舱内前视相机"，与主视口当前用什么相机无关。
-        // 单独按 1920x1080 离屏渲染一路 FPV 作为视频源，不随窗口/视口大小变化。
+        // 推流激活时临时保存主相机并切换至 fpv 视角离屏渲染 960x540 画面后恢复
         if (g_rtspActive.load() || (g_streamRun.load() && g_streamClients.load() > 0))
         {
             const int fpvId = mj_name2id(g_m, mjOBJ_CAMERA, "fpv");
@@ -2220,7 +2340,6 @@ static void DrawViewportPanel()
                 mjr_readPixels(fpvPix.data(), nullptr, svp, &g_con);
                 mjr_setBuffer(mjFB_WINDOW, &g_con);
                 PublishViewportFrame(fpvPix.data(), sw, sh);
-                // 恢复主视口相机，下一帧重新按 UI 状态更新
                 g_cam = saved;
             }
         }
@@ -2253,6 +2372,10 @@ static void DrawViewportPanel()
     ImGui::End();
 }
 
+// ----------------------------------------------------------------------------
+// 日志、闭环与遥测面板
+// ----------------------------------------------------------------------------
+// 绘制滚动日志面板，加锁拷贝日志行后渲染并自动跟随底部最新输出
 static void DrawLogPanel()
 {
     ImGui::Begin("Log", nullptr, ImGuiWindowFlags_NoCollapse);
@@ -2261,6 +2384,7 @@ static void DrawLogPanel()
     {
         std::vector<std::string> lines;
         {
+            // 持有 g_logMx 拷贝日志快照后立即解锁，避免 ImGui 绘制期间阻塞日志写入
             std::lock_guard<std::mutex> lk(g_logMx);
             lines.assign(g_logLines.begin(), g_logLines.end());
         }
@@ -2268,6 +2392,7 @@ static void DrawLogPanel()
         for (const auto& line : lines)
             ImGui::TextWrapped("%s", line.c_str());
         ImGui::PopTextWrapPos();
+        // 仅当滚动条已处于底部附近时自动滚至末尾，允许用户上翻查看历史日志
         if (ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 1.0f)
             ImGui::SetScrollHereY(1.0f);
     }
@@ -2276,9 +2401,7 @@ static void DrawLogPanel()
     ImGui::End();
 }
 
-// --------------------------------------------------------------------------
-// 控制链接 + 手动控制量：断开链接时可改，连接时只读显示宿主下发的值
-// --------------------------------------------------------------------------
+// 绘制闭环控制标签页，管理位姿目标设定、串联 PID 增益调节与宿主锁定状态
 static void DrawClosedLoopTab()
 {
     const bool linkOn = g_linkEnabled.load();
@@ -2286,6 +2409,7 @@ static void DrawClosedLoopTab()
     if (ImGui::Button(on ? "闭环保持：开" : "闭环保持：关", ImVec2(-1.0f, 28.0f)))
     {
         g_closedLoop = !on;
+        // 首次启用且未设目标时抓取当前位姿，否则仅清零速度与角速度内环 PID 状态
         if (!on)
         {
             if (!g_clTargetSet) ResetClosedLoopTarget();
@@ -2348,6 +2472,7 @@ static void DrawClosedLoopTab()
     edited |= drag3("Yaw##tgt", g_clTargetRpy[2]);
     ImGui::TextColored(ImVec4(0.55f, 0.75f, 0.95f, 1.0f), "实际  R %.1f  P %.1f  Yaw %.1f",
         actRpy[0], actRpy[1], actRpy[2]);
+    // 目标欧拉角被编辑后同步更新目标四元数 g_clQuatTarget
     if (edited)
     {
         g_clTargetSet = true;
@@ -2371,6 +2496,7 @@ static void DrawClosedLoopTab()
         ImGui::TextDisabled("只读：宿主 Param 帧驱动");
     else
         ImGui::TextDisabled("可编辑：连接后由宿主驱动");
+    // 连接宿主后由外部 Param 帧驱动参数，界面禁用增益表与重置操作以防止冲突
     ImGui::BeginDisabled(linkOn);
     const auto gainTable = [&](const char* id, const char* a0, const char* a1, const char* a2,
                                double* kp, double* ki, double* kd,
@@ -2446,6 +2572,7 @@ static void DrawClosedLoopTab()
     ImGui::EndDisabled();
 }
 
+// 绘制控制指令标签页，在联机时只读展示宿主指令并在脱机时提供滑块编辑与归零
 static void DrawCommandTab()
 {
     const bool linkOn = g_linkEnabled.load();
@@ -2464,6 +2591,7 @@ static void DrawCommandTab()
         { "Motion.Angle", "Angle", -0.78f, 0.85f, 0.01f },
     };
 
+    // 加锁保护 g_cmdValues 的并发读写，联机模式下只读显示否则允许拖拽修改
     std::lock_guard<std::mutex> lk(g_valMx);
     for (const Row& r : rows)
     {
@@ -2497,6 +2625,7 @@ static void DrawCommandTab()
     }
 }
 
+// 绘制传感器遥测标签页，展示深度、温度及由机器人四元数换算的欧拉角姿态
 static void DrawTelemetryTab()
 {
     ImGui::TextDisabled("SENSORS");
@@ -2510,11 +2639,11 @@ static void DrawTelemetryTab()
     }
     ImGui::Text("Depth  %.3f m", depth);
     ImGui::Text("Temp   %.2f", temp);
-    // 调试：显示当前姿态（度）
     {
         const int rb = mj_name2id(g_m, mjOBJ_BODY, "robot");
         if (rb >= 0)
         {
+            // 将 MuJoCo 机身四元数 (w,x,y,z) 转换为 Roll/Pitch/Yaw 角度并限幅防 asin 越界
             const double* q = g_d->xquat + 4 * rb;
             const double roll = std::atan2(2.0 * (q[0] * q[1] + q[2] * q[3]), 1.0 - 2.0 * (q[1] * q[1] + q[2] * q[2]));
             const double pitch = std::asin(std::max(-1.0, std::min(1.0, 2.0 * (q[0] * q[2] - q[3] * q[1]))));
@@ -2523,6 +2652,7 @@ static void DrawTelemetryTab()
         }
     }}
 
+// 绘制控制侧边栏内容，包含链路状态切换与闭环、指令、遥测标签页
 static void DrawControlContent()
 {
     const bool linkOn = g_linkEnabled.load();
@@ -2551,13 +2681,14 @@ static void DrawControlContent()
 }
 
 static bool g_sidebarVisible = true;
-static bool g_sidebarPageControl = false;   // false = Settings，true = Control（手动控制）
+static bool g_sidebarPageControl = false;
 
+// 使用 ImDrawList 绘制左侧导航栏矢量图标
 static void DrawRailIcon(int kind, ImVec2 center, float size, ImU32 color)
 {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const float s = size * 0.5f;
-    if (kind == 0) // gear
+    if (kind == 0)
     {
         dl->AddCircle(center, s * 0.55f, color, 16, 1.6f);
         dl->AddCircleFilled(center, s * 0.22f, color, 12);
@@ -2569,7 +2700,7 @@ static void DrawRailIcon(int kind, ImVec2 center, float size, ImU32 color)
             dl->AddLine(p0, p1, color, 2.0f);
         }
     }
-    else if (kind == 1) // viewport
+    else if (kind == 1)
     {
         const ImVec2 a(center.x - s, center.y - s * 0.75f);
         const ImVec2 b(center.x + s, center.y + s * 0.75f);
@@ -2577,7 +2708,7 @@ static void DrawRailIcon(int kind, ImVec2 center, float size, ImU32 color)
         dl->AddLine(ImVec2(a.x + 2, center.y + 2), ImVec2(b.x - 2, center.y + 2), color, 1.2f);
         dl->AddCircleFilled(ImVec2(center.x, center.y - 3), 2.2f, color);
     }
-    else if (kind == 2) // log
+    else if (kind == 2)
     {
         for (int i = 0; i < 3; ++i)
         {
@@ -2585,7 +2716,7 @@ static void DrawRailIcon(int kind, ImVec2 center, float size, ImU32 color)
             dl->AddLine(ImVec2(center.x - s, y), ImVec2(center.x + s, y), color, 1.6f);
         }
     }
-    else if (kind == 4) // control / sliders
+    else if (kind == 4)
     {
         for (int i = 0; i < 3; ++i)
         {
@@ -2595,7 +2726,7 @@ static void DrawRailIcon(int kind, ImVec2 center, float size, ImU32 color)
             dl->AddCircleFilled(ImVec2(kx, y), 2.4f, color);
         }
     }
-    else // info
+    else
     {
         dl->AddCircle(center, s * 0.95f, color, 20, 1.6f);
         dl->AddCircleFilled(ImVec2(center.x, center.y - s * 0.38f), 1.8f, color);
@@ -2603,6 +2734,7 @@ static void DrawRailIcon(int kind, ImVec2 center, float size, ImU32 color)
     }
 }
 
+// 绘制带悬停高亮、选中指示条与纹理回退的导航栏按钮
 static bool RailButton(const char* id, int kind, bool active, const char* tip)
 {
     ImGui::SetCursorPosX(8.0f);
@@ -2630,10 +2762,12 @@ static bool RailButton(const char* id, int kind, bool active, const char* tip)
         DrawRailIcon(kind, p + ImVec2(20, 20), 18.0f, color);
     if (hovered)
         ImGui::SetTooltip("%s", tip);
+    // 重置光标纵坐标以消除图标图像绘制偏移并保持按钮固定步进
     ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + 42.0f));
     return clicked;
 }
 
+// 绘制最左侧 56px 窄导航栏并切换设置与控制侧边栏页面
 static void DrawRail()
 {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
@@ -2668,6 +2802,10 @@ static void DrawRail()
 
 static void DrawTitleBar();
 
+// ----------------------------------------------------------------------------
+// 主界面布局与停靠区渲染
+// ----------------------------------------------------------------------------
+// 构建主窗口菜单栏、侧边栏与 DockSpace 停靠区域并调度面板绘制
 static void DrawMainUi()
 {
     if (!g_fullscreen) DrawTitleBar();
@@ -2754,12 +2892,12 @@ static void DrawMainUi()
     }
 
     ImGui::End();
+    // 依据导航栏、侧边栏与标题栏占位计算 DockArea 剩余客户区矩形
     const ImGuiViewport* mv = ImGui::GetMainViewport();
     const float left = mv->WorkPos.x + 56.0f + (g_sidebarVisible ? 270.0f : 0.0f);
     const float top = mv->WorkPos.y + (g_fullscreen ? 0.0f : kTitleBarHeight) + 30.0f;
     const float w = mv->WorkSize.x - (left - mv->WorkPos.x);
     const float h = mv->WorkSize.y - (top - mv->WorkPos.y);
-    // 主区域 DockSpace：View / Log 可以停靠、合并成页签，也可以拖出成浮动窗口
     ImGui::SetNextWindowPos(ImVec2(left, top));
     ImGui::SetNextWindowSize(ImVec2(w, h));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
@@ -2771,9 +2909,9 @@ static void DrawMainUi()
         ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     ImGui::PopStyleVar(3);
     const ImGuiID dockId = ImGui::GetID("MainDockSpace");
+    // 首次运行或布局缺失时重建 MainDockSpace 默认上下分栏节点
     if (ImGui::DockBuilderGetNode(dockId) == nullptr)
     {
-        // 首次运行：默认上 View 下 Log；之后用用户拖出来的布局
         ImGui::DockBuilderRemoveNode(dockId);
         ImGui::DockBuilderAddNode(dockId, ImGuiDockNodeFlags_DockSpace);
         ImGui::DockBuilderSetNodeSize(dockId, ImVec2(std::max(1.0f, w), std::max(1.0f, h)));
@@ -2789,22 +2927,31 @@ static void DrawMainUi()
     DrawLogPanel();
 }
 
+// ----------------------------------------------------------------------------
+// 视口截图与网络辅助
+// ----------------------------------------------------------------------------
+// 从 OpenGL 后备缓冲区读取像素并按 PPM P6 格式写入文件
 static void SaveScreenshotPpm(const std::string& path, int w, int h)
 {
     if (w <= 0 || h <= 0) return;
     std::vector<unsigned char> pix((size_t)w * h * 3);
+    // 设置 1 字节像素对齐以防止非 4 倍数宽度图像读取出现行偏移
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadBuffer(GL_BACK);
     glReadPixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, pix.data());
-    FILE* f = std::fopen(path.c_str(), "wb");
-    if (!f) return;
+    FILE* f = nullptr;
+    // 将 UTF-8 路径转为宽字符以配合 _wfopen_s 支持中文路径
+    const std::wstring wpath = SimUtf8ToWide(path);
+    if (wpath.empty() || _wfopen_s(&f, wpath.c_str(), L"wb") != 0 || !f) return;
     std::fprintf(f, "P6\n%d %d\n255\n", w, h);
+    // OpenGL 帧缓冲原点在左下角，写入 PPM 时需自底向上翻转行序
     for (int y = h - 1; y >= 0; --y)
         std::fwrite(&pix[(size_t)y * w * 3], 1, (size_t)w * 3, f);
     std::fclose(f);
     Log("截图已保存: %s (%dx%d)", path.c_str(), w, h);
 }
 
+// 解析本机首个非回环 IPv4 地址，查询失败时回退 127.0.0.1
 static std::string LocalIPv4()
 {
     char host[256] = {};
@@ -2829,18 +2976,27 @@ static std::string LocalIPv4()
     return fallback;
 }
 
-static void StreamSendAll(SOCKET s, const void* data, int size)
+// ----------------------------------------------------------------------------
+// HTTP MJPEG 视频推流服务
+// ----------------------------------------------------------------------------
+static std::mutex g_streamClientSockMx;
+static std::vector<SOCKET> g_streamClientSockets;
+
+// 循环调用 send 确保缓冲区全部字节完整写入目标套接字
+static bool StreamSendAll(SOCKET s, const void* data, int size)
 {
     const char* p = static_cast<const char*>(data);
     while (size > 0)
     {
         const int n = send(s, p, size, 0);
-        if (n <= 0) return;
+        if (n <= 0) return false;
         p += n;
         size -= n;
     }
+    return true;
 }
 
+// stb_image_write JPEG 编码回调，将编码字节追加到输出缓冲区
 static void JpegWriteCb(void* ctx, void* data, int size)
 {
     auto* out = static_cast<std::vector<unsigned char>*>(ctx);
@@ -2848,25 +3004,27 @@ static void JpegWriteCb(void* ctx, void* data, int size)
     out->insert(out->end(), p, p + size);
 }
 
+// 翻转、裁剪缩放视口帧并编码为 JPEG，同步投递至 MJPEG 与 RTSP
 static void PublishViewportFrame(const unsigned char* rgb, int w, int h)
 {
     const bool mjpegWanted = g_streamRun.load() && g_streamClients.load() > 0;
     if ((!mjpegWanted && !g_rtspActive.load()) || w <= 0 || h <= 0) return;
+    // 限流为约 33ms 一帧，避免高频编码与锁竞争拖慢渲染主循环
     static auto last = std::chrono::steady_clock::now();
     const auto now = std::chrono::steady_clock::now();
     if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last).count() < 33) return;
     last = now;
 
+    // 将 OpenGL 底向上像素缓冲垂直翻转为常规顶向下行序
     std::vector<unsigned char> top((size_t)w * h * 3);
     for (int y = 0; y < h; ++y)
         std::memcpy(top.data() + (size_t)y * w * 3, rgb + (size_t)(h - 1 - y) * w * 3, (size_t)w * 3);
 
-    // 出流固定 1920x1080（1080p）：等比放大到“铺满”，超出部分居中裁掉（不拉伸、不留黑边）
     constexpr int kOutW = 960;
     constexpr int kOutH = 540;
     std::vector<unsigned char> scaled((size_t)kOutW * kOutH * 3, 0);
     {
-        // 取能覆盖整个输出的最小缩放；源里被裁掉的部分左右/上下对称
+        // 按 960x540 目标宽高比居中裁剪原图后再做最近邻缩放
         const int cw = std::min(w, (int)std::lround((double)kOutW * h / kOutH));
         const int ch = std::min(h, (int)std::lround((double)kOutH * w / kOutW));
         const int ox = (w - cw) / 2;
@@ -2889,6 +3047,7 @@ static void PublishViewportFrame(const unsigned char* rgb, int w, int h)
     if (!stbi_write_jpg_to_func(JpegWriteCb, &jpg, kOutW, kOutH, 3, scaled.data(), 55)) return;
     if (mjpegWanted)
     {
+        // 持锁更新全局最新 JPEG 帧并递增序号以通知推流线程
         std::lock_guard<std::mutex> lk(g_jpegMx);
         g_jpegFrame = jpg;
         ++g_jpegSeq;
@@ -2896,14 +3055,33 @@ static void PublishViewportFrame(const unsigned char* rgb, int w, int h)
     if (g_rtspActive.load()) PushRtspJpeg(jpg);
 }
 
+// 处理单个 HTTP 客户端连接，按请求路径返回预览页或持续推送 MJPEG 流
 static void StreamClientThread(SOCKET s)
 {
+    {
+        std::lock_guard<std::mutex> lk(g_streamClientSockMx);
+        g_streamClientSockets.push_back(s);
+    }
+    // 退出前从全局活跃套接字列表注销、关闭句柄并递减客户端计数
+    auto cleanup = [&]() {
+        {
+            std::lock_guard<std::mutex> lk(g_streamClientSockMx);
+            g_streamClientSockets.erase(
+                std::remove(g_streamClientSockets.begin(), g_streamClientSockets.end(), s),
+                g_streamClientSockets.end());
+        }
+        closesocket(s);
+        --g_streamClients;
+    };
+
+    // 设置 2000ms 收发超时防止异常客户端无限挂起推流线程
     int timeout = 2000;
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
 
     char req[2048] = {};
     const int n = recv(s, req, sizeof(req) - 1, 0);
-    if (n <= 0) { closesocket(s); --g_streamClients; return; }
+    if (n <= 0) { cleanup(); return; }
     req[n] = 0;
 
     const bool mjpeg = std::strstr(req, "GET /stream.mjpg") != nullptr;
@@ -2916,8 +3094,7 @@ static void StreamClientThread(SOCKET s)
             "<img src='/stream.mjpg' style='width:100%;height:auto'>"
             "</body></html>";
         StreamSendAll(s, html, (int)std::strlen(html));
-        closesocket(s);
-        --g_streamClients;
+        cleanup();
         return;
     }
 
@@ -2926,17 +3103,23 @@ static void StreamClientThread(SOCKET s)
         "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n"
         "Cache-Control: no-cache, no-store\r\n"
         "Connection: close\r\n\r\n";
-    StreamSendAll(s, hdr, (int)std::strlen(hdr));
+    if (!StreamSendAll(s, hdr, (int)std::strlen(hdr)))
+    {
+        cleanup();
+        return;
+    }
 
     unsigned long long last = 0;
     while (g_streamRun.load())
     {
+        // 对比原子帧序号避免重复发送同一帧，无新帧时短暂休眠让出 CPU
         if (g_jpegSeq.load() == last)
         {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             continue;
         }
         std::vector<unsigned char> frame;
+        // 锁内仅拷贝帧数据与序号，随后在锁外执行阻塞网络发送
         {
             std::lock_guard<std::mutex> lk(g_jpegMx);
             frame = g_jpegFrame;
@@ -2947,14 +3130,15 @@ static void StreamClientThread(SOCKET s)
         char part[160] = {};
         std::snprintf(part, sizeof(part),
             "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %zu\r\n\r\n", frame.size());
-        StreamSendAll(s, part, (int)std::strlen(part));
-        StreamSendAll(s, frame.data(), (int)frame.size());
-        StreamSendAll(s, "\r\n", 2);
+        if (!StreamSendAll(s, part, (int)std::strlen(part)) ||
+            !StreamSendAll(s, frame.data(), (int)frame.size()) ||
+            !StreamSendAll(s, "\r\n", 2))
+            break;
     }
-    closesocket(s);
-    --g_streamClients;
+    cleanup();
 }
 
+// 后台循环接收推流监听套接字连接并为每个客户端分离独立服务线程
 static void StreamAcceptLoop()
 {
     while (g_streamRun.load())
@@ -2962,6 +3146,7 @@ static void StreamAcceptLoop()
         sockaddr_in addr{};
         int len = sizeof(addr);
         SOCKET c = accept(g_streamListen, reinterpret_cast<sockaddr*>(&addr), &len);
+        // 监听套接字处于非阻塞模式，无新连接时休眠 20ms 避免空转
         if (c == INVALID_SOCKET)
         {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -2972,6 +3157,7 @@ static void StreamAcceptLoop()
     }
 }
 
+// 初始化 Winsock 并在 127.0.0.1 启动非阻塞 HTTP MJPEG 监听服务
 static bool StartStreamServer()
 {
     if (g_streamRun.load()) return true;
@@ -2985,6 +3171,7 @@ static bool StartStreamServer()
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
+    // 仅绑定本地回环地址以限制推流服务仅本机访问
     addr.sin_addr.s_addr = inet_addr("127.0.0.1");
     addr.sin_port = htons((u_short)g_cfg.streamPort);
     if (bind(g_streamListen, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
@@ -2995,6 +3182,7 @@ static bool StartStreamServer()
         Log("视频推流端口 %d 绑定失败", g_cfg.streamPort);
         return false;
     }
+    // 设为非阻塞模式以便退出时 StreamAcceptLoop 及时响应停止标志
     u_long nonblock = 1;
     ioctlsocket(g_streamListen, FIONBIO, &nonblock);
     g_streamRun = true;
@@ -3003,6 +3191,7 @@ static bool StartStreamServer()
     return true;
 }
 
+// 停止视频流服务线程并关闭所有客户端连接以等待工作线程退出
 static void StopStreamServer()
 {
     if (!g_streamRun.exchange(false)) return;
@@ -3012,18 +3201,33 @@ static void StopStreamServer()
         g_streamListen = INVALID_SOCKET;
     }
     if (g_streamThread.joinable()) g_streamThread.join();
+    {
+        // 在锁内对活跃客户端套接字执行 shutdown 以唤醒阻塞收发线程
+        std::lock_guard<std::mutex> lk(g_streamClientSockMx);
+        for (SOCKET s : g_streamClientSockets)
+            shutdown(s, SD_BOTH);
+    }
+    // 循环等待客户端计数归零，超时上限约 1 秒以防阻塞退出
+    for (int i = 0; i < 200 && g_streamClients.load() > 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
 }
 
+// ----------------------------------------------------------------------------
+// RTSP 推流与 GStreamer 管线
+// ----------------------------------------------------------------------------
+// RTSP 媒体配置回调，获取 appsrc 并注册卸载清理信号
 static void OnRtspMediaConfigure(GstRTSPMediaFactory*, GstRTSPMedia* media, gpointer)
 {
     GstElement* element = gst_rtsp_media_get_element(media);
-    GstElement* src = gst_bin_get_by_name(GST_BIN(element), "src");
+    GstElement* src = element ? gst_bin_get_by_name(GST_BIN(element), "src") : nullptr;
+    if (element) gst_object_unref(element);
     {
         std::lock_guard<std::mutex> lk(g_rtspMx);
         if (g_rtspAppSrc) gst_object_unref(g_rtspAppSrc);
         g_rtspAppSrc = src;
         g_rtspActive = (src != nullptr);
     }
+    // 媒体管线卸载时在互斥锁内释放 appsrc 引用并置空状态
     g_signal_connect(media, "unprepared", G_CALLBACK(+[](GstRTSPMedia*, gpointer)
     {
         std::lock_guard<std::mutex> lk(g_rtspMx);
@@ -3032,10 +3236,12 @@ static void OnRtspMediaConfigure(GstRTSPMediaFactory*, GstRTSPMedia* media, gpoi
     }), nullptr);
 }
 
+// 向 GStreamer RTSP 管线的 appsrc 推送单帧 JPEG 数据
 static void PushRtspJpeg(const std::vector<unsigned char>& jpg)
 {
     GstElement* src = nullptr;
     {
+        // 仅在锁内增加 appsrc 引用计数，避免持锁推送缓冲区引发死锁
         std::lock_guard<std::mutex> lk(g_rtspMx);
         if (g_rtspAppSrc) src = GST_ELEMENT(gst_object_ref(g_rtspAppSrc));
     }
@@ -3051,6 +3257,7 @@ static void PushRtspJpeg(const std::vector<unsigned char>& jpg)
     gst_object_unref(src);
 }
 
+// 初始化 GStreamer 并启动本地 RTSP H.264 推流服务
 static bool StartRtspServer()
 {
     if (g_rtspRunning) return true;
@@ -3071,6 +3278,7 @@ static bool StartRtspServer()
     auto addFactory = [&](const char* path)
     {
         GstRTSPMediaFactory* factory = gst_rtsp_media_factory_new();
+        // 构建实时 JPEG 解码转 I420 并由 openh264enc 编码推流的漏斗管线
         gst_rtsp_media_factory_set_launch(factory,
             "( appsrc name=src is-live=true do-timestamp=true format=time "
             "caps=image/jpeg,framerate=30/1 "
@@ -3085,9 +3293,10 @@ static bool StartRtspServer()
         gst_rtsp_mount_points_add_factory(mounts, path, factory);
     };
     addFactory("/rov");
-    addFactory("/main.264");   // 兼容 Robot-UI 现有 Camera.stream 路径
+    addFactory("/main.264");
     g_object_unref(mounts);
 
+    // 使用独立 GMainContext 与工作线程运行主循环，避免阻塞 UI
     g_rtspContext = g_main_context_new();
     g_rtspLoop = g_main_loop_new(g_rtspContext, FALSE);
     const guint attachId = gst_rtsp_server_attach(server, g_rtspContext);
@@ -3114,6 +3323,7 @@ static bool StartRtspServer()
     return true;
 }
 
+// 终止 RTSP 主循环线程并按序释放 GStreamer 与 GLib 资源
 static void StopRtspServer()
 {
     if (!g_rtspRunning) return;
@@ -3121,6 +3331,7 @@ static void StopRtspServer()
     if (g_rtspLoop) g_main_loop_quit(g_rtspLoop);
     if (g_rtspThread.joinable()) g_rtspThread.join();
     {
+        // 需先退出循环并 join 线程后再按逆序清理 appsrc 与 server
         std::lock_guard<std::mutex> lk(g_rtspMx);
         if (g_rtspAppSrc) { gst_object_unref(g_rtspAppSrc); g_rtspAppSrc = nullptr; }
     }
@@ -3129,6 +3340,10 @@ static void StopRtspServer()
     if (g_rtspContext) { g_main_context_unref(g_rtspContext); g_rtspContext = nullptr; }
 }
 
+// ----------------------------------------------------------------------------
+// 无边框窗口控制与自定义标题栏
+// ----------------------------------------------------------------------------
+// 切换窗口最大化与还原状态，处于全屏时先委托切换全屏
 static void ToggleMaximize()
 {
     if (!g_mainHwnd) return;
@@ -3136,6 +3351,7 @@ static void ToggleMaximize()
     ShowWindow(g_mainHwnd, IsZoomed(g_mainHwnd) ? SW_RESTORE : SW_MAXIMIZE);
 }
 
+// 在置顶无边框全屏与普通窗口之间切换并保存还原区域
 static void ToggleFullscreen()
 {
     if (!g_mainHwnd) return;
@@ -3164,10 +3380,12 @@ static void ToggleFullscreen()
     }
 }
 
+// 自定义 Win32 窗口过程，处理无边框窗口四周 6px 边缘缩放命中
 static LRESULT CALLBACK BorderlessWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == WM_NCHITTEST)
     {
+        // 将坐标字强转为有符号 short 再转 LONG，兼容多屏负坐标
         POINT pt{ (LONG)(short)LOWORD(lp), (LONG)(short)HIWORD(lp) };
         ScreenToClient(hwnd, &pt);
         RECT rc{};
@@ -3189,12 +3407,19 @@ static LRESULT CALLBACK BorderlessWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
     return CallWindowProc(g_oldWndProc, hwnd, msg, wp, lp);
 }
 
+// 加载标题栏与设置按钮 PNG 图标并上传为 OpenGL 纹理
 static void LoadTitleIcon()
 {
     auto load = [](const fs::path& path, GLuint& tex, int* w, int* h)
     {
+        std::ifstream fin(path, std::ios::binary);
+        if (!fin) return;
+        const std::vector<unsigned char> bytes(
+            (std::istreambuf_iterator<char>(fin)), std::istreambuf_iterator<char>());
+        if (bytes.empty()) return;
         int comp = 0;
-        unsigned char* data = stbi_load(path.string().c_str(), w, h, &comp, 4);
+        unsigned char* data = stbi_load_from_memory(
+            bytes.data(), (int)bytes.size(), w, h, &comp, 4);
         if (!data) return;
         glGenTextures(1, &tex);
         glBindTexture(GL_TEXTURE_2D, tex);
@@ -3203,12 +3428,13 @@ static void LoadTitleIcon()
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         stbi_image_free(data);
     };
-    const fs::path dir = fs::path(g_uiConfigPath).parent_path() / "asset" / "icons";
+    const fs::path dir = SimPath(g_uiConfigPath).parent_path() / L"asset" / L"icons";
     int gw = 0, gh = 0;
-    load(dir / "rov_simulator_icon.png", g_iconTex, &g_iconW, &g_iconH);
-    load(dir / "codicon_settings_gear.png", g_gearTex, &gw, &gh);
+    load(dir / L"rov_simulator_icon.png", g_iconTex, &g_iconW, &g_iconH);
+    load(dir / L"codicon_settings_gear.png", g_gearTex, &gw, &gh);
 }
 
+// 绘制标题栏最小化、最大化/还原或关闭矢量按钮并检测点击
 static bool TitleButton(const char* id, ImVec2 pos, int kind)
 {
     ImGui::SetCursorScreenPos(pos);
@@ -3220,9 +3446,9 @@ static bool TitleButton(const char* id, ImVec2 pos, int kind)
             kind == 2 ? IM_COL32(196, 43, 28, 255) : IM_COL32(255, 255, 255, 18));
     const ImU32 col = IM_COL32(205, 205, 205, 255);
     const ImVec2 c = pos + ImVec2(23, kTitleBarHeight * 0.5f);
-    if (kind == 0) // minimize
+    if (kind == 0)
         dl->AddLine(c + ImVec2(-6, 4), c + ImVec2(6, 4), col, 1.4f);
-    else if (kind == 1) // maximize / restore
+    else if (kind == 1)
     {
         if (glfwGetWindowAttrib(g_mainWin, GLFW_MAXIMIZED))
         {
@@ -3232,12 +3458,13 @@ static bool TitleButton(const char* id, ImVec2 pos, int kind)
         else
             dl->AddRect(c + ImVec2(-6, -6), c + ImVec2(6, 6), col, 0, 0, 1.3f);
     }
-    else // close
+    else
         dl->AddLine(c + ImVec2(-6, -6), c + ImVec2(6, 6), col, 1.5f),
         dl->AddLine(c + ImVec2(6, -6), c + ImVec2(-6, 6), col, 1.5f);
     return clicked;
 }
 
+// 绘制全屏外的主窗口自定义标题栏，支持左键拖拽与窗口控制
 static void DrawTitleBar()
 {
     if (g_fullscreen) return;
@@ -3262,9 +3489,9 @@ static void DrawTitleBar()
     dl->AddLine(origin + ImVec2(0, kTitleBarHeight - 1), origin + ImVec2(w, kTitleBarHeight - 1),
         IM_COL32(10, 10, 10, 255), 1.0f);
 
-    // drag area (avoid the three caption buttons)
     ImGui::SetCursorScreenPos(origin);
     ImGui::InvisibleButton("##title_drag", ImVec2(w - 46.0f * 3.0f, kTitleBarHeight));
+    // 左键按下标题空白区时释放捕获并转发 HTCAPTION 触发系统拖拽
     if (ImGui::IsItemClicked(ImGuiMouseButton_Left))
     {
         ReleaseCapture();
@@ -3296,6 +3523,10 @@ static void DrawTitleBar()
     ImGui::End();
 }
 
+// ----------------------------------------------------------------------------
+// GUI 应用生命周期与主渲染循环
+// ----------------------------------------------------------------------------
+// 初始化 GLFW、Win32 钩子、ImGui 与推流服务并运行主渲染循环
 static int RunApp()
 {
     if (!glfwInit())
@@ -3322,6 +3553,7 @@ static int RunApp()
     if (HWND hwnd = glfwGetWin32Window(win))
     {
         g_mainHwnd = hwnd;
+        // 子类化 Win32 窗口过程以接管无边框窗口边框拖拽命中测试
         g_oldWndProc = (WNDPROC)SetWindowLongPtrA(hwnd, GWLP_WNDPROC, (LONG_PTR)BorderlessWndProc);
         HICON icon = (HICON)LoadImageA(GetModuleHandleA(nullptr), MAKEINTRESOURCEA(IDI_APPICON),
             IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED);
@@ -3333,7 +3565,7 @@ static int RunApp()
     }
     glfwMakeContextCurrent(win);
     LoadTitleIcon();
-    glfwSwapInterval(1);   // 垂直同步：稳定 60，避免空转抢 CPU
+    glfwSwapInterval(1);
     glfwSetKeyCallback(win, KeyCB);
     glfwSetMouseButtonCallback(win, ButtonCB);
     glfwSetCursorPosCallback(win, CursorCB);
@@ -3344,9 +3576,8 @@ static int RunApp()
     ImGui::StyleColorsDark();
     {
         ImGuiIO& io = ImGui::GetIO();
-        // 允许 View / Log 窗口停靠（拖到一起可以合并成页签、拖到边缘可以分屏）
         io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
-        // 中文字体：Windows 自带雅黑；没有就退回默认字体
+        // 优先加载微软雅黑全中文字符集，失败时回退至 ImGui 默认字体
         if (!io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\msyh.ttc", 18.0f,
                 nullptr, io.Fonts->GetGlyphRangesChineseFull()))
             io.Fonts->AddFontDefault();
@@ -3378,6 +3609,7 @@ static int RunApp()
     while (!glfwWindowShouldClose(win))
     {
         glfwPollEvents();
+        // 每帧非阻塞轮询默认 GMainContext 以派发待处理的 GLib 事件
         if (g_main_context_pending(nullptr))
             g_main_context_iteration(nullptr, FALSE);
         ImGui_ImplOpenGL3_NewFrame();
@@ -3397,6 +3629,7 @@ static int RunApp()
 
         if (g_simRunning && g_m && g_d && !g_paused.load())
         {
+            // 累加帧时间并钳制单帧最多步进 50 个物理步以防卡顿雪崩
             acc += dt;
             int steps = 0;
             const double ts = g_m->opt.timestep;
@@ -3408,6 +3641,7 @@ static int RunApp()
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
 
         ++g_frameNo;
+        // 启用截图参数时在第 45 帧导出 PPM 图像并自动关闭窗口
         if (!g_screenshotPath.empty() && g_frameNo == 45)
         {
             SaveScreenshotPpm(g_screenshotPath, fbw, fbh);
@@ -3425,6 +3659,7 @@ static int RunApp()
         }
     }
 
+    // 按推流服务、仿真核心、ImGui 后端与 GLFW 的逆序释放资源
     StopRtspServer();
     StopStreamServer();
     StopSim();
@@ -3436,6 +3671,10 @@ static int RunApp()
     return 0;
 }
 
+// ----------------------------------------------------------------------------
+// 无头仿真循环与程序入口
+// ----------------------------------------------------------------------------
+// 按配置的物理频率定周期推进仿真步进直至退出标志置位
 static int RunHeadless()
 {
     const auto period = std::chrono::microseconds((long long)(1000000.0 / std::max(1.0, g_cfg.physicsHz)));
@@ -3455,6 +3694,7 @@ static BOOL WINAPI CtrlHandler(DWORD)
     return TRUE;
 }
 
+// 解析命令行参数并根据无头或桌面模式加载配置与启动仿真
 int main(int argc, char** argv)
 {
     std::string configPath;
@@ -3475,7 +3715,6 @@ int main(int argc, char** argv)
 
     std::string err;
 
-    // 无界面模式：保留给 CI / 批量测试
     if (forceHeadless)
     {
         if (!LoadConfig(configPath, err)) { Log("%s", err.c_str()); return 2; }
@@ -3495,12 +3734,12 @@ int main(int argc, char** argv)
         return rc;
     }
 
-    // 图形模式：双击即打开配置/控制窗口，不再需要命令行
+    // 桌面 GUI 模式下隐藏默认控制台窗口，仅保留图形界面
     if (HWND console = GetConsoleWindow())
         ShowWindow(console, SW_HIDE);
     g_uiConfigPath = configPath;
-    Log("ROV Simulator starting, config=%s", fs::path(configPath).filename().string().c_str());
-    if (fs::is_regular_file(fs::u8path(configPath)))
+    Log("ROV Simulator starting, config=%s", SimPathUtf8(SimPath(configPath).filename()).c_str());
+    if (fs::is_regular_file(SimPath(configPath)))
     {
         if (!LoadConfig(configPath, err))
             g_uiMessage = err;
@@ -3516,8 +3755,9 @@ int main(int argc, char** argv)
         g_cfg.height = forceH;
     }
 
-    g_cfg.model = (fs::path(configPath).parent_path() / "asset" / "Robot" / "scene.xml")
-        .lexically_normal().string();
+    // 基于配置文件所在目录解析模型相对路径并统一转换为 UTF-8
+    g_cfg.model = SimPathUtf8(
+        (SimPath(configPath).parent_path() / L"asset" / L"Robot" / L"scene.xml").lexically_normal());
     std::snprintf(g_uiModel, sizeof(g_uiModel), "asset/Robot/scene.xml");
     std::snprintf(g_uiHost, sizeof(g_uiHost), "%s", g_cfg.bindHost.c_str());
     g_uiPort = g_cfg.port;
@@ -3528,7 +3768,6 @@ int main(int argc, char** argv)
     return RunApp();
 }
 
-// Windows 子系统入口：GUI 启动不创建控制台窗口
 int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int)
 {
     return main(__argc, __argv);

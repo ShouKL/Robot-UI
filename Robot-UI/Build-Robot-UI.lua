@@ -36,6 +36,11 @@ project "Robot-UI"
    -- 第三方头一律走 external include（/external:I + /external:W0）：
    -- OpenCV / GStreamer / Vulkan / Walnut 自身的告警不再算到本项目头上，
    -- 否则 Code Analysis 会刷出成百条 cv::AutoBuffer、cvflann 之类的提示。
+   includedirs
+   {
+      "src",
+   }
+
    externalincludedirs
    {
       "../Walnut/vendor/imgui",

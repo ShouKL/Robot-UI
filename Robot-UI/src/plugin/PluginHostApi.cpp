@@ -1,21 +1,25 @@
-// ==========================================================================
-// PluginHostApi.cpp — RuiHostApi 适配层：插件通过这张 C 函数表调用宿主能力
-// --------------------------------------------------------------------------
-// 这里只做「ABI 参数校验 + 转发到 PluginManager / drive / channels」；
-// 宿主生命周期（扫描、启停、卸载、每帧分发）在 PluginManager.cpp。
-// 函数表本体与字段语义见 plugin_api.h。
-// ==========================================================================
-#include "PluginManager.h"
+// ============================================================================
+// File   : Robot-UI/src/plugin/PluginHostApi.cpp
+// Module : Plugin / Host
+// Brief  : 实现 PluginManager 向插件暴露的宿主 API 回调及协议运行时桥接
+// Details:
+//   - 实现日志、ImGui 上下文、菜单、窗口、面板查询、覆盖层、字体及数据目录等 Api* 回调
+//   - 提供状态快照、帧触发与 YAML 协议配置读写辅助（如 ApiProtocolSettingSetInt/Bool）
+//   - 实现协议提供者注册及编辑器绘制、Schema 复制与运行时启停/字段命令转发方法
+// ============================================================================
+#include "plugin/PluginManager.h"
+#include "platform/FileService.h"
 #include "Walnut/Image.h"
 #include "..\..\..\plugins\sdk\rui_plugin.h"
-#include "..\core\Core.h"
-#include "..\graph\LogicGraphEditor.h"
-#include "..\graph\LogicGraph.h"
-#include "..\model\Input.h"
-#include "..\runtime\ChannelHub.h"
-#include "..\runtime\Driver.h"
-#include "..\runtime\InputRuntime.h"
-#include "..\ui\Style.h"
+#include "core/Core.h"
+#include "core/StringUtil.h"
+#include "ui/editors/LogicGraphCanvas.h"
+#include "model/LogicGraphModel.h"
+#include "model/InputModel.h"
+#include "runtime/bus/ChannelHub.h"
+#include "runtime/comm/DriveRuntime.h"
+#include "runtime/input/InputRuntime.h"
+#include "ui/common/Style.h"
 #include "Walnut/Application.h"
 #include <GLFW/glfw3.h>
 #define GLFW_EXPOSE_NATIVE_WIN32
@@ -28,11 +32,12 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 namespace fs = std::filesystem;
 
-// ==========================================================================
-// RuiHostApi thunk
-// ==========================================================================
+// ----------------------------------------------------------------------------
+// 基础日志与插件扩展注册接口
+// ----------------------------------------------------------------------------
 void PluginManager::ApiLog(int level, const char* message)
 {
     if (!message)
@@ -49,6 +54,7 @@ void* PluginManager::ApiImGuiContext()
 {
     return (void*)ImGui::GetCurrentContext();
 }
+// 注册插件菜单项并绑定当前插件归属信息与自增句柄
 int PluginManager::ApiMenuAdd(const char* path, void (*callback)(void*), void* user)
 {
     if (!s_Instance || !path || !callback)
@@ -63,6 +69,7 @@ int PluginManager::ApiMenuAdd(const char* path, void (*callback)(void*), void* u
     s_Instance->m_Menu.push_back(std::move(entry));
     return s_Instance->m_Menu.back().handle;
 }
+// 按句柄从插件菜单列表移除对应菜单项
 void PluginManager::ApiMenuRemove(int handle)
 {
     if (!s_Instance)
@@ -72,11 +79,11 @@ void PluginManager::ApiMenuRemove(int handle)
         [handle](const MenuEntry& e) { return e.handle == handle; }),
         menu.end());
 }
+// 注册插件窗口，同插件重复标题复用原句柄，跨插件冲突返回失败
 int PluginManager::ApiWindowAdd(const char* title, void (*draw)(void*, int*), void* user)
 {
     if (!s_Instance || !title || !draw)
         return -1;
-    // 窗口标题按 owner 隔离：别的插件不能抢占/覆盖同名窗口
     for (const auto& w : s_Instance->m_Windows)
     {
         if (w.title != title)
@@ -86,7 +93,7 @@ int PluginManager::ApiWindowAdd(const char* title, void (*draw)(void*, int*), vo
             WL_ERROR_TAG("PLUGIN", "窗口 '{}' 已被插件 '{}' 占用", title, w.owner);
             return -1;
         }
-        return w.handle;   // 同一插件重复注册，返回已有句柄
+        return w.handle;
     }
     WindowEntry entry;
     entry.title = title;
@@ -94,11 +101,12 @@ int PluginManager::ApiWindowAdd(const char* title, void (*draw)(void*, int*), vo
     entry.ownerPath = s_Instance->m_CurrentOwnerPath;
     entry.draw = draw;
     entry.user = user;
-    entry.open = false;   // 统一从侧栏「扩展」打开，避免启动时冒窗
+    entry.open = false;
     entry.handle = s_Instance->m_NextHandle++;
     s_Instance->m_Windows.push_back(std::move(entry));
     return s_Instance->m_Windows.back().handle;
 }
+// 按句柄移除窗口，仅允许属主插件或全局上下文执行
 void PluginManager::ApiWindowRemove(int handle)
 {
     if (!s_Instance)
@@ -119,6 +127,7 @@ int PluginManager::ApiWindowIsOpen(const char* title)
 {
     return (s_Instance && s_Instance->IsWindowOpen(title)) ? 1 : 0;
 }
+// 注册周期性 Tick 回调并返回在列表中的索引句柄
 int PluginManager::ApiTickAdd(void (*callback)(void*, float), void* user, float interval)
 {
     if (!s_Instance || !callback)
@@ -137,6 +146,7 @@ int PluginManager::ApiStateSnapshot(RuiStateSnapshot* out)
 {
     return s_Instance ? s_Instance->FillSnapshot(out) : 0;
 }
+// 按路径查询运行时状态数值并通过 ok 指针反馈是否命中
 double PluginManager::ApiStateGet(const char* path, int* ok)
 {
     double value = 0.0;
@@ -147,28 +157,29 @@ double PluginManager::ApiStateGet(const char* path, int* ok)
 }
 void PluginManager::ApiFrameToggle(int flatIndex)
 {
-    // 旧连接池的"单帧开关"已随 RobotStatus 移除：新链路由 drive:: 按链接频率整帧发送。
     (void)flatIndex;
 }
 void PluginManager::ApiFrameSendOnce(int flatIndex)
 {
     (void)flatIndex;
 }
-// 侧栏的窗口名是 "##SidebarFixed"（隐藏名），对外用可读名
+
+// ----------------------------------------------------------------------------
+// ImGui 面板查询与覆盖层接口
+// ----------------------------------------------------------------------------
 static const char* kSidebarRawName = "##SidebarFixed";
 static const char* kSidebarFriendly = "Sidebar";
 static bool IsSidebarWindow(const char* rawName)
 {
     return rawName && std::strcmp(rawName, kSidebarRawName) == 0;
 }
-// 对外名（好友名）→ 真实窗口名
 static const char* ToRawPanelName(const char* friendly)
 {
     if (friendly && std::strcmp(friendly, kSidebarFriendly) == 0)
         return kSidebarRawName;
     return friendly;
 }
-// 遍历 ImGui 窗口，按标题找矩形（物理像素，相对窗口客户区）
+// 按原始窗口名查找 ImGui 窗口，优先返回活跃实例
 static ImGuiWindow* FindImGuiWindow(const char* title)
 {
     ImGuiContext* ctx = ImGui::GetCurrentContext();
@@ -181,7 +192,6 @@ static ImGuiWindow* FindImGuiWindow(const char* title)
             continue;
         if (std::strcmp(w->Name, title) != 0)
             continue;
-        // 同名窗口可能同时存在（停靠实例 + 浮动实例），优先可见的那个
         if (w->Active || w->WasActive)
             return w;
         if (!fallback)
@@ -189,6 +199,7 @@ static ImGuiWindow* FindImGuiWindow(const char* title)
     }
     return fallback;
 }
+// 获取指定面板在主视口帧缓冲坐标系下的像素矩形
 int PluginManager::ApiPanelRect(const char* title, int out[4])
 {
     if (!out)
@@ -196,31 +207,25 @@ int PluginManager::ApiPanelRect(const char* title, int out[4])
     ImGuiWindow* w = FindImGuiWindow(ToRawPanelName(title));
     if (!w)
         return 0;
-    // 只给「本帧真的绘制过」的窗口：隐藏/未布局的窗口会保留上一次布局的
-    // 陈旧尺寸（可能远超屏幕），拿它做选区就是错的
-    // tick 可能在本帧 Begin 之前运行，此时 Active 已被重置；
-    // WasActive 表示「上一帧绘制过」，两者取或即可
     if (!w->Active && !w->WasActive)
         return 0;
     ImGuiIO& io = ImGui::GetIO();
-    // 用真实帧缓冲尺寸推算 DPI 缩放：fb / DisplaySize
     int fbW = 0, fbH = 0;
     GLFWwindow* win = Walnut::Application::Get().GetWindowHandle();
     if (win)
         glfwGetFramebufferSize(win, &fbW, &fbH);
+    // 按帧缓冲与逻辑显示尺寸比例换算 DPI 缩放并裁剪至主视口
     float scale = 1.0f;
     if (io.DisplaySize.x > 0.0f && fbW > 0)
         scale = (float)fbW / io.DisplaySize.x;
-    // ImGui 坐标 → 物理像素；窗口位置相对主视口
     const ImVec2 origin = ImGui::GetMainViewport()->Pos;
-    // 夹到主视口内，避免把框画到屏幕外
     const float vpW = ImGui::GetMainViewport()->Size.x * scale;
     const float vpH = ImGui::GetMainViewport()->Size.y * scale;
     float x0 = std::max(0.0f, (w->Pos.x - origin.x) * scale);
     float y0 = std::max(0.0f, (w->Pos.y - origin.y) * scale);
     float x1 = std::min(vpW, (w->Pos.x - origin.x + w->Size.x) * scale);
     float y1 = std::min(vpH, (w->Pos.y - origin.y + w->Size.y) * scale);
-    if (x1 - x0 < 32.0f || y1 - y0 < 32.0f)   // 太小的多半是占位/塌陷窗口
+    if (x1 - x0 < 32.0f || y1 - y0 < 32.0f)
         return 0;
     out[0] = (int)x0;
     out[1] = (int)y0;
@@ -228,6 +233,7 @@ int PluginManager::ApiPanelRect(const char* title, int out[4])
     out[3] = (int)(y1 - y0);
     return 1;
 }
+// 枚举当前可见或停靠选中的有效面板名称并映射侧边栏别名
 int PluginManager::ApiPanelList(const char** out, int maxCount)
 {
     if (!out || maxCount <= 0)
@@ -238,38 +244,26 @@ int PluginManager::ApiPanelList(const char** out, int maxCount)
     int n = 0;
     for (ImGuiWindow* w : ctx->Windows)
     {
-        // 注意：不要排除 DockIsActive —— 停靠且处于当前标签页的面板正是它
-        // 用 Active（本帧真的绘制过）判断可见性：
-        // 停靠窗口的 Hidden 常态为 1，不能拿来当可见性
         if (!w || !w->Name || !w->Name[0])
             continue;
         if (w->Name[0] == '#' && !IsSidebarWindow(w->Name))
             continue;
-        // 可见性判别：
-        //  · 停靠窗口 → 必须是它所在 dock 节点「选中的那个标签页」
-        //    （DockIsActive 只是「节点里多于一个窗口」，对同节点所有标签都成立）
-        //  · 浮动窗口 → 看 Active
+        // 停靠窗口仅保留当前选中标签页，非停靠窗口要求处于活跃状态
         if (ImGuiDockNode* node = w->DockNode)
         {
             if (node->SelectedTabId != w->TabId)
                 continue;
         }
-        else if (!w->Active && !w->WasActive)   // tick 早于本帧 Begin，要看上一帧
+        else if (!w->Active && !w->WasActive)
         {
             continue;
         }
-        // 子窗口一般不算面板；但 Terminal 这类面板本身是带标题的子窗口，
-        // 用「名字里没有 /」来区分（ImGui 给子窗口的名字是 父/子 形式）
         if ((w->Flags & ImGuiWindowFlags_ChildWindow) && std::strchr(w->Name, '/'))
             continue;
-        // 跳过未真正布局的窗口：位置为负或尺寸是 ImGui 最小值时，
-        // 面板其实没显示（例如没被选中的 dock 标签页），抓它只会拿到空气
         if (w->Size.x < 32.0f || w->Size.y < 32.0f)
             continue;
         if (w->Pos.x < -1.0f || w->Pos.y < -1.0f)
             continue;
-        // 排除 ImGui 兜底窗口（Debug##Default）：它是在 Begin/End 之外调用
-        // ImGui 函数时自动创建的隐形窗口，不是真实面板
         if (w->IsFallbackWindow)
             continue;
         if (std::strncmp(w->Name, "Debug##", 7) == 0)
@@ -282,6 +276,7 @@ int PluginManager::ApiPanelList(const char** out, int maxCount)
     }
     return n;
 }
+// 注册屏幕绘制覆盖层回调并返回自增句柄
 int PluginManager::ApiOverlayAdd(void (*draw)(void* user), void* user)
 {
     if (!s_Instance || !draw)
@@ -294,6 +289,7 @@ int PluginManager::ApiOverlayAdd(void (*draw)(void* user), void* user)
     s_Instance->m_Overlays.push_back(e);
     return e.handle;
 }
+// 按句柄移除已注册的屏幕覆盖层回调
 void PluginManager::ApiOverlayRemove(int handle)
 {
     if (!s_Instance)
@@ -303,6 +299,7 @@ void PluginManager::ApiOverlayRemove(int handle)
         [&](const OverlayEntry& e) { return e.handle == handle; }),
         v.end());
 }
+// 按坐标逆序命中检测最顶层可见面板并写入名称缓冲区
 int PluginManager::ApiPanelAt(int x, int y, char* out, int cap)
 {
     if (!out || cap <= 0)
@@ -311,7 +308,7 @@ int PluginManager::ApiPanelAt(int x, int y, char* out, int cap)
     if (!ctx)
         return 0;
     const ImVec2 m((float)x, (float)y);
-    // 逆序遍历：ImGui 里越靠后的窗口越在上层
+    // 从窗口列表末尾逆序遍历以匹配 ImGui 渲染最顶层窗口
     for (int i = ctx->Windows.Size - 1; i >= 0; --i)
     {
         ImGuiWindow* w = ctx->Windows[i];
@@ -319,28 +316,24 @@ int PluginManager::ApiPanelAt(int x, int y, char* out, int cap)
             continue;
         if (w->Name[0] == '#' && !IsSidebarWindow(w->Name))
             continue;
-        // 可见性判别：
-        //  · 停靠窗口 → 必须是它所在 dock 节点「选中的那个标签页」
-        //    （DockIsActive 只是「节点里多于一个窗口」，对同节点所有标签都成立）
-        //  · 浮动窗口 → 看 Active
         if (ImGuiDockNode* node = w->DockNode)
         {
             if (node->SelectedTabId != w->TabId)
                 continue;
         }
-        else if (!w->Active && !w->WasActive)   // tick 早于本帧 Begin，要看上一帧
+        else if (!w->Active && !w->WasActive)
         {
             continue;
         }
-        if (w->IsFallbackWindow)                                  // Debug##Default 幽灵窗口
+        if (w->IsFallbackWindow)
             continue;
         if (std::strncmp(w->Name, "Debug##", 7) == 0)
             continue;
-        if (std::strcmp(w->Name, "DockSpaceWindow") == 0)          // dock 根窗口
+        if (std::strcmp(w->Name, "DockSpaceWindow") == 0)
             continue;
         if ((w->Flags & ImGuiWindowFlags_ChildWindow) && std::strchr(w->Name, '/'))
             continue;
-        if (w->Size.x < 32.0f || w->Size.y < 32.0f)                // 塌陷/占位
+        if (w->Size.x < 32.0f || w->Size.y < 32.0f)
             continue;
         if (m.x >= w->Pos.x && m.x <= w->Pos.x + w->Size.x &&
             m.y >= w->Pos.y && m.y <= w->Pos.y + w->Size.y)
@@ -352,6 +345,7 @@ int PluginManager::ApiPanelAt(int x, int y, char* out, int cap)
     }
     return 0;
 }
+// 设置已注册插件窗口的期望尺寸，供后续绘制应用
 void PluginManager::ApiWindowSetSize(const char* title, float w, float h)
 {
     if (!s_Instance || !title || w <= 0.0f || h <= 0.0f)
@@ -366,32 +360,36 @@ void PluginManager::ApiWindowSetSize(const char* title, float w, float h)
         }
     }
 }
+
+// ----------------------------------------------------------------------------
+// 平台资源、路径与本地化接口
+// ----------------------------------------------------------------------------
 void* PluginManager::ApiNativeWindow(void)
 {
     return (void*)glfwGetWin32Window(Walnut::Application::Get().GetWindowHandle());
 }
+// 向宿主应用请求按指定路径与像素大小异步重载字体
 int PluginManager::ApiFontReload(const char* path, float pixels)
 {
     if (!path || !*path)
         return -1;
-    // 交给宿主渲染层：下一帧开始前重建图集并重新上传
     Walnut::Application::Get().RequestFontReload(path, pixels);
     WL_INFO_TAG("PLUGIN", "font reload requested: {} @ {:.1f}px", path, pixels);
     return 0;
 }
+// 返回当前插件或宿主的数据目录 UTF-8 路径
 const char* PluginManager::ApiDataDir()
 {
-    // 插件自己的数据目录：plugins/<name>/data
-    // 由 .ruiplug 的位置推导：plugins/<name>/<cfg>/x.ruiplug → plugins/<name>/data
-    // 扁平布局 plugins/x.ruiplug → plugins/data（共享）
     if (!s_Instance)
         return "";
     if (!s_Instance->m_CurrentOwnerPath.empty())
     {
         std::filesystem::path dir = Utf8ToPath(s_Instance->m_CurrentOwnerPath).parent_path();
-        const std::string cfg = dir.filename().string();
+        const std::string cfg = FileService::PathToUtf8(dir.filename());
+        // 若插件位于构建配置子目录下则上溯一级再拼接 data 目录
         if (cfg == "Debug" || cfg == "Release" || cfg == "Dist")
             dir = dir.parent_path();
+        // 使用静态字符串缓存返回指针，后续调用会覆盖前一次结果
         static std::string s_cache;
         s_cache = PathToUtf8(dir / "data");
         return s_cache.c_str();
@@ -402,6 +400,7 @@ const char* PluginManager::ApiWorkspaceDir()
 {
     return s_Instance ? s_Instance->m_WorkspaceDir.c_str() : "";
 }
+// 注册或清空全局文本翻译回调并同步刷新翻译器状态
 void PluginManager::ApiSetTranslator(const char* (*translate)(const char* source))
 {
     if (!s_Instance)
@@ -427,9 +426,10 @@ void PluginManager::ApiSetTranslator(const char* (*translate)(const char* source
         WL_INFO_TAG("PLUGIN", "Translator cleared (back to English)");
 }
 
-// ==========================================================================
-// 协议类型插件（v22）
-// ==========================================================================
+// ----------------------------------------------------------------------------
+// 插件配置 YAML 节点辅助函数
+// ----------------------------------------------------------------------------
+// 匿名命名空间，封装配置键的公共前缀路由与 YAML 节点构造
 namespace
 {
     constexpr const char* kCommonLinkPrefix = "comm.link.";
@@ -445,7 +445,7 @@ namespace
         return key.rfind(kCommonSerialPrefix, 0) == 0 && key.size() > strlen(kCommonSerialPrefix);
     }
 
-    // "comm.link.*" 是所有协议共用的连接配置；其余 key 属于当前协议 type。
+    // 按配置类型与键名查找 YAML 节点，自动路由公共通信前缀
     YAML::Node FindSetting(const YAML::Node* doc, const std::string& type, const std::string& key)
     {
         if (!doc || !*doc || !(*doc).IsMap())
@@ -481,6 +481,7 @@ namespace
         return {};
     }
 
+    // 确保根节点下存在指定插件类型的 Map 配置节
     bool EnsureTypeSection(YAML::Node& root, const std::string& type)
     {
         if (type.empty())
@@ -495,6 +496,7 @@ namespace
         return root[type].IsMap();
     }
 
+    // 确保根节点下存在 comm 及其指定子节的 Map 结构
     bool EnsureCommonCommSection(YAML::Node& root, const char* sectionName)
     {
         if (!root || root.IsNull())
@@ -510,6 +512,7 @@ namespace
         return root["comm"][sectionName].IsMap();
     }
 
+    // 解析配置键所属父节点与叶键名，必要时自动创建缺失节点
     bool PrepareSettingParent(YAML::Node& root, const std::string& type, const std::string& key,
         YAML::Node& parent, std::string& leaf)
     {
@@ -536,6 +539,7 @@ namespace
         return true;
     }
 
+    // 解析 YAML 标量节点为布尔值并兼容常见开关文本写法
     bool ReadBoolScalar(const YAML::Node& node, bool& out)
     {
         if (!node || !node.IsScalar())
@@ -543,10 +547,7 @@ namespace
         try
         {
             const std::string s = node.as<std::string>();
-            std::string lower;
-            lower.reserve(s.size());
-            for (char c : s)
-                lower.push_back((char)std::tolower((unsigned char)c));
+            const std::string lower = rui::ToLower(s);
             if (lower == "true" || lower == "1" || lower == "yes" || lower == "on")
             {
                 out = true;
@@ -557,6 +558,7 @@ namespace
                 out = false;
                 return true;
             }
+            // 常见开关文本未命中时回退至 YAML::Node 默认布尔解析
             out = node.as<bool>();
             return true;
         }
@@ -567,6 +569,10 @@ namespace
     }
 }
 
+// ----------------------------------------------------------------------------
+// 协议提供者注册与查询
+// ----------------------------------------------------------------------------
+// 注册插件协议提供者并校验必填回调、ABI 版本与类型唯一性
 int PluginManager::ApiProtocolProviderAdd(const RuiProtocolProvider* provider)
 {
     if (!s_Instance || !provider || !provider->type || !provider->type[0] ||
@@ -574,6 +580,7 @@ int PluginManager::ApiProtocolProviderAdd(const RuiProtocolProvider* provider)
         return -1;
     if (s_Instance->m_CurrentOwner.empty())
         return -1;
+    // 按各版本新增字段偏移区分结构体大小，struct_size 为 0 按 v22 处理
     constexpr uint32_t v22Size = static_cast<uint32_t>(offsetof(RuiProtocolProvider, schema));
     constexpr uint32_t v23Size = static_cast<uint32_t>(offsetof(RuiProtocolProvider, runtime_field_type));
     constexpr uint32_t v24Size = static_cast<uint32_t>(offsetof(RuiProtocolProvider, message_count));
@@ -595,7 +602,6 @@ int PluginManager::ApiProtocolProviderAdd(const RuiProtocolProvider* provider)
     entry.structSize = provider->struct_size;
     entry.drawEditor = provider->draw_editor;
     entry.user = provider->user;
-    // v23/v24 字段只有在结构体确实包含它们时才读取；旧插件仍可继续加载。
     if (provider->struct_size >= v23Size)
     {
         entry.schema = provider->schema;
@@ -635,6 +641,7 @@ int PluginManager::ApiProtocolProviderAdd(const RuiProtocolProvider* provider)
     return 0;
 }
 
+// 汇总活跃插件提供的协议类型与显示名称并按类型字典序返回
 std::vector<std::pair<std::string, std::string>> PluginManager::GetProtocolProviders() const
 {
     std::vector<std::pair<std::string, std::string>> result;
@@ -654,6 +661,10 @@ bool PluginManager::HasProtocolProvider(const std::string& type) const
     return false;
 }
 
+// ----------------------------------------------------------------------------
+// 协议编辑器与 Schema 接口
+// ----------------------------------------------------------------------------
+// 建立活动协议文档上下文并调用插件提供的协议编辑器绘制回调
 bool PluginManager::DrawProtocolEditor(const std::string& type, const std::string& path,
     uint64_t revision, YAML::Node& doc)
 {
@@ -662,6 +673,7 @@ bool PluginManager::DrawProtocolEditor(const std::string& type, const std::strin
     if (it == m_ProtocolProviders.end() || !IsOwnerActive(it->owner) || !it->drawEditor)
         return false;
 
+    // 回调期间绑定活动协议上下文以支持编辑器读写配置，结束后清空
     m_ActiveProtocolDoc = &doc;
     m_ActiveProtocolType = type;
     m_ActiveProtocolPath = path;
@@ -674,6 +686,7 @@ bool PluginManager::DrawProtocolEditor(const std::string& type, const std::strin
     return true;
 }
 
+// 获取并校验协议提供者的 RuiProtocolSchema 后拷贝至输出参数
 bool PluginManager::CopyProtocolSchema(const std::string& type, RuiProtocolSchema& out) const
 {
     const auto it = std::find_if(m_ProtocolProviders.begin(), m_ProtocolProviders.end(),
@@ -685,6 +698,7 @@ bool PluginManager::CopyProtocolSchema(const std::string& type, RuiProtocolSchem
         return false;
     if (schema->struct_size != 0 && schema->struct_size < sizeof(RuiProtocolSchema))
         return false;
+    // 拦截计数非零但数组指针为空的无效 Schema，避免后续越界访问
     if ((schema->field_count > 0 && !schema->fields) ||
         (schema->action_count > 0 && !schema->actions))
         return false;
@@ -692,6 +706,10 @@ bool PluginManager::CopyProtocolSchema(const std::string& type, RuiProtocolSchem
     return true;
 }
 
+// ----------------------------------------------------------------------------
+// 协议运行时生命周期与字段读写
+// ----------------------------------------------------------------------------
+// 检查协议提供者是否处于活跃状态且具备完整的运行时核心回调
 bool PluginManager::HasProtocolRuntime(const std::string& type) const
 {
     const auto it = std::find_if(m_ProtocolProviders.begin(), m_ProtocolProviders.end(),
@@ -702,6 +720,7 @@ bool PluginManager::HasProtocolRuntime(const std::string& type) const
         it->runtimeStop && it->runtimeReadMessageField && it->runtimeSendMessage;
 }
 
+// 加载配置文件并设置协议上下文后创建协议运行时实例
 void* PluginManager::ProtocolRuntimeCreate(const std::string& type, const std::string& path)
 {
     const auto it = std::find_if(m_ProtocolProviders.begin(), m_ProtocolProviders.end(),
@@ -713,7 +732,14 @@ void* PluginManager::ProtocolRuntimeCreate(const std::string& type, const std::s
     YAML::Node doc;
     try
     {
-        doc = YAML::LoadFile(path);
+        // 通过 Utf8ToPath 转换配置路径以兼容跨平台非 ASCII 文件名
+        std::ifstream ifs(Utf8ToPath(path), std::ios::binary);
+        if (!ifs.is_open())
+        {
+            WL_WARN_TAG("PLUGIN", "协议运行时无法打开配置文件 '{}'", path);
+            return nullptr;
+        }
+        doc = YAML::Load(ifs);
     }
     catch (const std::exception& e)
     {
@@ -721,14 +747,19 @@ void* PluginManager::ProtocolRuntimeCreate(const std::string& type, const std::s
         return nullptr;
     }
 
+    // 保存并恢复外层协议上下文与插件路径以支持运行时创建期间安全重入
     YAML::Node* savedDoc = m_ActiveProtocolDoc;
     const std::string savedType = m_ActiveProtocolType;
     const std::string savedPath = m_ActiveProtocolPath;
+    const std::string savedOwnerPath = m_CurrentOwnerPath;
     m_ActiveProtocolDoc = &doc;
     m_ActiveProtocolType = type;
     m_ActiveProtocolPath = path;
+    BeginPluginCallback(it->owner);
+    m_CurrentOwnerPath = it->ownerPath;
 
     void* instance = nullptr;
+    // 吞掉 runtimeCreate 异常以确保外层上下文和插件作用域正常还原
     try
     {
         instance = it->runtimeCreate(it->user, path.c_str());
@@ -738,24 +769,28 @@ void* PluginManager::ProtocolRuntimeCreate(const std::string& type, const std::s
         instance = nullptr;
     }
 
+    m_CurrentOwnerPath = savedOwnerPath;
+    EndPluginCallback();
     m_ActiveProtocolDoc = savedDoc;
     m_ActiveProtocolType = savedType;
     m_ActiveProtocolPath = savedPath;
     return instance;
 }
 
+// 销毁协议运行时实例，插件停用后仍执行释放
 void PluginManager::ProtocolRuntimeDestroy(const std::string& type, void* instance)
 {
     if (!instance)
         return;
     const auto it = std::find_if(m_ProtocolProviders.begin(), m_ProtocolProviders.end(),
         [&](const ProtocolProviderEntry& p) { return p.type == type; });
-    if (it == m_ProtocolProviders.end() || !IsOwnerActive(it->owner) ||
-        !it->runtimeDestroy)
+    // 刻意不检查 IsOwnerActive，确保停用或卸载插件后仍能释放实例
+    if (it == m_ProtocolProviders.end() || !it->runtimeDestroy)
         return;
     it->runtimeDestroy(it->user, instance);
 }
 
+// 仅在所属插件活跃时启动指定的协议运行时实例
 int PluginManager::ProtocolRuntimeStart(const std::string& type, void* instance)
 {
     if (!instance)
@@ -768,18 +803,19 @@ int PluginManager::ProtocolRuntimeStart(const std::string& type, void* instance)
     return it->runtimeStart(it->user, instance);
 }
 
+// 停止协议运行时实例，不校验插件活跃状态以保证停用清理
 void PluginManager::ProtocolRuntimeStop(const std::string& type, void* instance)
 {
     if (!instance)
         return;
     const auto it = std::find_if(m_ProtocolProviders.begin(), m_ProtocolProviders.end(),
         [&](const ProtocolProviderEntry& p) { return p.type == type; });
-    if (it == m_ProtocolProviders.end() || !IsOwnerActive(it->owner) ||
-        !it->runtimeStop)
+    if (it == m_ProtocolProviders.end() || !it->runtimeStop)
         return;
     it->runtimeStop(it->user, instance);
 }
 
+// 从协议运行时读取指定字段的 double 数值
 int PluginManager::ProtocolRuntimeReadField(const std::string& type, void* instance,
     const char* fieldId, double* out)
 {
@@ -793,6 +829,7 @@ int PluginManager::ProtocolRuntimeReadField(const std::string& type, void* insta
     return it->runtimeReadField(it->user, instance, fieldId, out);
 }
 
+// 在协议运行时上触发指定动作并传入目标数值
 int PluginManager::ProtocolRuntimeInvokeAction(const std::string& type, void* instance,
     const char* actionId, double value)
 {
@@ -806,6 +843,7 @@ int PluginManager::ProtocolRuntimeInvokeAction(const std::string& type, void* in
     return it->runtimeInvokeAction(it->user, instance, actionId, value);
 }
 
+// 查询协议字段值类型，未实现回调时默认回退为 RUI_VALUE_F64
 uint32_t PluginManager::ProtocolRuntimeFieldType(const std::string& type,
     const char* fieldId)
 {
@@ -819,6 +857,7 @@ uint32_t PluginManager::ProtocolRuntimeFieldType(const std::string& type,
     return it->runtimeFieldType(it->user, fieldId);
 }
 
+// 从协议运行时读取指定字段的文本内容到调用方缓冲区
 int PluginManager::ProtocolRuntimeReadText(const std::string& type, void* instance,
     const char* fieldId, char* out, int cap)
 {
@@ -832,6 +871,9 @@ int PluginManager::ProtocolRuntimeReadText(const std::string& type, void* instan
     return it->runtimeReadText(it->user, instance, fieldId, out, cap);
 }
 
+// ----------------------------------------------------------------------------
+// 协议消息与命令元数据查询
+// ----------------------------------------------------------------------------
 uint32_t PluginManager::ProtocolMessageCount(const std::string& type) const
 {
     const auto it = std::find_if(m_ProtocolProviders.begin(), m_ProtocolProviders.end(),
@@ -870,6 +912,10 @@ const RuiProtocolCommandDesc* PluginManager::ProtocolCommandAt(
     return it->commandAt(it->user, index);
 }
 
+// ----------------------------------------------------------------------------
+// 协议消息与命令运行时收发
+// ----------------------------------------------------------------------------
+// 按消息名与字段名读取协议运行时中的数值字段
 int PluginManager::ProtocolRuntimeReadMessageField(const std::string& type,
     void* instance, const char* message, const char* field, double* out)
 {
@@ -883,6 +929,7 @@ int PluginManager::ProtocolRuntimeReadMessageField(const std::string& type,
     return it->runtimeReadMessageField(it->user, instance, message, field, out);
 }
 
+// 按消息名与字段名读取协议运行时中的文本字段到缓冲区
 int PluginManager::ProtocolRuntimeReadMessageText(const std::string& type,
     void* instance, const char* message, const char* field, char* out, int cap)
 {
@@ -896,6 +943,7 @@ int PluginManager::ProtocolRuntimeReadMessageText(const std::string& type,
     return it->runtimeReadMessageText(it->user, instance, message, field, out, cap);
 }
 
+// 通过协议运行时发送携带字段值数组的指定消息
 int PluginManager::ProtocolRuntimeSendMessage(const std::string& type,
     void* instance, const char* message, const RuiProtocolFieldValue* values,
     uint32_t count)
@@ -910,6 +958,7 @@ int PluginManager::ProtocolRuntimeSendMessage(const std::string& type,
     return it->runtimeSendMessage(it->user, instance, message, values, count);
 }
 
+// 通过协议运行时下发携带参数数组的指定控制命令
 int PluginManager::ProtocolRuntimeSendCommand(const std::string& type,
     void* instance, const char* command, const RuiProtocolFieldValue* values,
     uint32_t count)
@@ -924,6 +973,10 @@ int PluginManager::ProtocolRuntimeSendCommand(const std::string& type,
     return it->runtimeSendCommand(it->user, instance, command, values, count);
 }
 
+// ----------------------------------------------------------------------------
+// 活动协议配置读写 Host API
+// ----------------------------------------------------------------------------
+// 从当前活动协议 YAML 文档读取字符串配置并写入定长缓冲区
 int PluginManager::ApiProtocolSettingGetString(const char* key, char* out, int cap)
 {
     if (!s_Instance || !s_Instance->m_ActiveProtocolDoc || !key || !out || cap <= 0)
@@ -944,6 +997,7 @@ int PluginManager::ApiProtocolSettingGetString(const char* key, char* out, int c
     }
 }
 
+// 从当前活动协议 YAML 文档读取整型配置，缺失或转换失败返回 0
 int PluginManager::ApiProtocolSettingGetInt(const char* key, int* out)
 {
     if (!s_Instance || !s_Instance->m_ActiveProtocolDoc || !key || !out)
@@ -963,6 +1017,7 @@ int PluginManager::ApiProtocolSettingGetInt(const char* key, int* out)
     }
 }
 
+// 从当前活动协议 YAML 文档读取布尔配置并转换为 0 或 1
 int PluginManager::ApiProtocolSettingGetBool(const char* key, int* out)
 {
     if (!s_Instance || !s_Instance->m_ActiveProtocolDoc || !key || !out)
@@ -978,6 +1033,7 @@ int PluginManager::ApiProtocolSettingGetBool(const char* key, int* out)
     return 1;
 }
 
+// 向当前活动协议 YAML 文档写入字符串配置，必要时创建父节点
 int PluginManager::ApiProtocolSettingSetString(const char* key, const char* value)
 {
     if (!s_Instance || !s_Instance->m_ActiveProtocolDoc || !key || !value)
@@ -991,6 +1047,7 @@ int PluginManager::ApiProtocolSettingSetString(const char* key, const char* valu
     return 1;
 }
 
+// 向当前活动协议 YAML 文档写入整型配置，必要时创建父节点
 int PluginManager::ApiProtocolSettingSetInt(const char* key, int value)
 {
     if (!s_Instance || !s_Instance->m_ActiveProtocolDoc || !key)
@@ -1004,6 +1061,7 @@ int PluginManager::ApiProtocolSettingSetInt(const char* key, int value)
     return 1;
 }
 
+// 向当前活动协议 YAML 文档写入布尔配置，非零值映射为 true
 int PluginManager::ApiProtocolSettingSetBool(const char* key, int value)
 {
     if (!s_Instance || !s_Instance->m_ActiveProtocolDoc || !key)

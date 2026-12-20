@@ -1,17 +1,12 @@
-// thrust_curve_editor.cpp — 推力曲线编辑器（原生插件）
-// ----------------------------------------------------------------------------
-// 数据由插件自己拥有并保存：<插件目录>/data/thrust_curve.yaml`n// （插件按自身 DLL 位置定位，整个插件文件夹可整体搬移到别的主程序）
-//
-// 交互（全部在图上完成，没有点表）：
-//   中键拖动  → 平移视图（网格跟着走）
-//   滚轮      → 以光标为中心缩放
-//   左键      → 选中点（空白处点一下取消选择）
-//   长按拖动  → 移动选中的点（按住 >150ms 后拖动）
-//   右键      → 删除光标下的点
-//   双击空白  → 在该位置添加一个点
-//   选中后可直接在顶部输入框里改 Thrust / PWM 数值
 // ============================================================================
-
+// File   : plugins/thrust_curve_editor/thrust_curve_editor.cpp
+// Module : Plugin / Editor
+// Brief  : 基于 ImPlot 实现推力-PWM 曲线交互编辑与分段最小二乘拟合插件
+// Details:
+//   - 定义 Curve、Pt 与 SideFit，以 GoldenMin、MinimiseCoarse 与 Fit 拟合分段曲线
+//   - 通过 LoadFromFile、ImportLegacyFile 与 SaveToFile 读写 thrust_curve.yaml
+//   - 定义 Handle 与 LeftMode 交互状态，注册 Thrust Curve Editor 窗口及参数校验
+// ============================================================================
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -30,13 +25,17 @@
 #include <vector>
 
 #include "rui_plugin.h"
+#include "rui_util.h"
 #include "../sdk/rui_ui.h"
 
 namespace ui = rui::ui;
 
 namespace {
 
-// 曲线数据结构（本插件私有，宿主完全不知道）
+// ----------------------------------------------------------------------------
+// 推力曲线数据结构与全局状态
+// ----------------------------------------------------------------------------
+// 存储分段线性推力曲线的断点推力、PWM映射值与安全限幅参数
 struct Curve
 {
     double nt_end = -1.0;
@@ -54,109 +53,49 @@ struct Curve
     float  default_pwm = 500.0f;
 };
 
+// 表示单个采样点或拟合控制点的推力与PWM坐标
 struct Pt
 {
-    float x = 0.0f;   // thrust
-    float y = 0.0f;   // pwm
+    float x = 0.0f;
+    float y = 0.0f;
 };
 
 Curve           g_Curve;
 std::vector<Pt> g_Raw;
-std::vector<Pt> g_Fit;            // 6 点拟合折线
-bool            g_Dirty   = false;
+std::vector<Pt> g_Fit;
 std::string     g_File;
 char            g_Status[256] = {};
 
-// 视图（关掉 auto-fit 后由平移/缩放接管）
 double g_XMin = -1.2, g_XMax = 1.2;
 double g_YMin = 0.0,  g_YMax = 1000.0;
 bool   g_NeedFitView = true;
-
-// 选中与拖动状态
 
 void BuildFitPoints();
 void Fit();
 void SetStatus(const char *fmt, ...);
 bool SaveToFile();
 
-// ---------------------------------------------------------------------------
-// 文件路径与读写
-// ---------------------------------------------------------------------------
-
-// 插件自身所在目录（不含结尾分隔符）。返回空表示无法定位。
-std::string ModuleDir()
-{
-    HMODULE mod = nullptr;
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            (LPCWSTR)&ModuleDir, &mod) || !mod)
-        return {};
-
-    wchar_t buf[MAX_PATH] = {};
-    const DWORD n = GetModuleFileNameW(mod, buf, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH)
-        return {};
-
-    std::wstring ws(buf, n);
-    const size_t slash = ws.find_last_of(L"\\/");
-    if (slash == std::wstring::npos)
-        return {};
-
-    ws.resize(slash);
-
-    const int need = WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), (int)ws.size(),
-                                         nullptr, 0, nullptr, nullptr);
-    if (need <= 0)
-        return {};
-
-    std::string out((size_t)need, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), (int)ws.size(),
-                        out.data(), need, nullptr, nullptr);
-    return out;
-}
-
-// 读环境变量（避免 getenv 的 C4996 警告）
-bool GetEnv(const char *name)
-{
-    char *buf  = nullptr;
-    size_t len = 0;
-    if (_dupenv_s(&buf, &len, name) != 0 || !buf)
-        return false;
-
-    const bool on = (len > 1);
-    free(buf);
-    return on;
-}
-
+// ----------------------------------------------------------------------------
+// 存储路径与状态辅助工具
+// ----------------------------------------------------------------------------
+// 递归创建指定UTF-8目录并在失败时静默忽略错误码
 void EnsureDir(const std::string &dir)
 {
     if (dir.empty())
         return;
 
     std::error_code ec;
-    std::filesystem::create_directories(std::filesystem::path(dir), ec);
+    std::filesystem::create_directories(rui::Utf8Path(dir), ec);
 }
 
-// 数据目录：<插件目录>/data
-// 这样 .ruiplug + data/ + README 构成一个自包含的插件文件夹，
-// 直接拷到别的主程序的 plugins 目录下即可使用。
-// 插件在 plugins/<name>/<cfg>/ 下，数据统一放 plugins/<name>/data（配置之间共享）
+// 优先查询插件根目录下的data子目录并在失败时回退至宿主数据目录
 std::string StorageDir()
 {
-    std::string self = ModuleDir();
-    if (!self.empty())
-    {
-        const size_t slash = self.find_last_of("\\/");
-        if (slash != std::string::npos)
-        {
-            const std::string leaf = self.substr(slash + 1);
-            if (leaf == "Debug" || leaf == "Release" || leaf == "Dist")
-                self = self.substr(0, slash);
-        }
-        return self + "\\data\\";     // 目录在首次保存时才创建
-    }
+    // 传入当前函数地址向PluginRoot反查插件根目录路径
+    const std::string root = rui::PluginRoot(reinterpret_cast<const void*>(&StorageDir));
+    if (!root.empty())
+        return root + "\\data\\";
 
-    // 定位失败时退回宿主提供的共享数据目录
     const RuiHostApi *api = rui::Host();
     if (!api || !api->data_dir)
         return {};
@@ -189,21 +128,13 @@ void SetStatus(const char *fmt, ...)
     va_end(args);
 }
 
-std::string Trim(const std::string &s)
-{
-    const size_t b = s.find_first_not_of(" \t\r\n");
-    if (b == std::string::npos) return {};
-    const size_t e = s.find_last_not_of(" \t\r\n");
-    return s.substr(b, e - b + 1);
-}
-
 void SortRaw()
 {
     std::stable_sort(g_Raw.begin(), g_Raw.end(),
                      [](const Pt &a, const Pt &b) { return a.x < b.x; });
 }
 
-// PWM 限值缺失/异常时给一组能用的默认值（否则 Y 轴会缩成一条线）
+// 校验并重置异常的PWM上下限及越界的默认中位PWM值
 void SanitizeLimits()
 {
     if (!(g_Curve.pwm_max > g_Curve.pwm_min))
@@ -215,11 +146,15 @@ void SanitizeLimits()
         g_Curve.default_pwm = 0.5f * (g_Curve.pwm_min + g_Curve.pwm_max);
 }
 
-// 读取指定路径的曲线文件（用于从旧的共享目录迁移）
+// ----------------------------------------------------------------------------
+// 曲线文件读写与旧版迁移
+// ----------------------------------------------------------------------------
+// 从旧版YAML文件迁移采样点与PWM限幅并要求至少两个有效点
 bool ImportLegacyFile(const std::string &path)
 {
-    FILE *f = nullptr;
-    if (path.empty() || fopen_s(&f, path.c_str(), "rb") != 0 || !f)
+    // 通过OpenUtf8File以二进制只读方式打开UTF-8路径文件
+    FILE *f = rui::OpenUtf8File(path, L"rb");
+    if (!f)
         return false;
 
     g_Raw.clear();
@@ -231,7 +166,7 @@ bool ImportLegacyFile(const std::string &path)
 
     while (fgets(line, sizeof(line), f))
     {
-        const std::string s = Trim(line);
+        const std::string s = rui::Trim(line);
         if (s.empty() || s[0] == '#')
             continue;
 
@@ -247,8 +182,8 @@ bool ImportLegacyFile(const std::string &path)
         if (colon == std::string::npos)
             continue;
 
-        const std::string key = Trim(s.substr(0, colon));
-        const std::string val = Trim(s.substr(colon + 1));
+        const std::string key = rui::Trim(s.substr(0, colon));
+        const std::string val = rui::Trim(s.substr(colon + 1));
 
         if (key == "pwm_min")          pwmMin = (float)atof(val.c_str());
         else if (key == "pwm_max")     pwmMax = (float)atof(val.c_str());
@@ -256,6 +191,7 @@ bool ImportLegacyFile(const std::string &path)
     }
     fclose(f);
 
+    // 采样点不足两个时放弃迁移并保留原有曲线参数
     if (g_Raw.size() < 2)
         return false;
 
@@ -267,6 +203,7 @@ bool ImportLegacyFile(const std::string &path)
     SetStatus("migrated curve from %s", path.c_str());
     return true;
 }
+// 加载当前曲线YAML配置并在文件缺失时尝试迁移旧数据与重拟合
 void LoadFromFile()
 {
     g_Raw.clear();
@@ -280,23 +217,21 @@ void LoadFromFile()
         return;
     }
 
-    FILE *f = nullptr;
-    if (fopen_s(&f, g_File.c_str(), "rb") != 0 || !f)
+    FILE *f = rui::OpenUtf8File(g_File, L"rb");
+    if (!f)
     {
-        // 旧版本把数据放在宿主共享的 <plugins>/data 下：一次性迁移到插件目录
+        // 主配置文件不存在时回退读取宿主目录中的旧版配置并自动转存
         const RuiHostApi *host = rui::Host();
         if (host && host->data_dir && ImportLegacyFile(std::string(host->data_dir()) + "\\thrust_curve.yaml"))
         {
             SortRaw();
             Fit();
-            SaveToFile();      // 立刻落到插件自己的目录，完成迁移
+            SaveToFile();
             return;
         }
 
-
         SanitizeLimits();
         SetStatus("no curve file yet — double-click the plot to add points");
-        g_Dirty = false;
         BuildFitPoints();
         return;
     }
@@ -305,11 +240,11 @@ void LoadFromFile()
     int  loaded = 0;
     while (fgets(line, sizeof(line), f))
     {
-        const std::string s = Trim(line);
+        const std::string s = rui::Trim(line);
         if (s.empty() || s[0] == '#')
             continue;
 
-        if (s[0] == '-')                        // raw_points: - [x, y]
+        if (s[0] == '-')
         {
             const char *p = s.c_str();
             while (*p && *p != '[') ++p;
@@ -323,8 +258,8 @@ void LoadFromFile()
         if (colon == std::string::npos)
             continue;
 
-        const std::string key = Trim(s.substr(0, colon));
-        const std::string val = Trim(s.substr(colon + 1));
+        const std::string key = rui::Trim(s.substr(0, colon));
+        const std::string val = rui::Trim(s.substr(colon + 1));
 
         if      (key == "pwm_min")     { g_Curve.pwm_min     = (float)atof(val.c_str()); ++loaded; }
         else if (key == "pwm_max")     { g_Curve.pwm_max     = (float)atof(val.c_str()); ++loaded; }
@@ -343,13 +278,14 @@ void LoadFromFile()
     SortRaw();
     BuildFitPoints();
     SanitizeLimits();
+    // 仅当原始采样点不少于两个时才触发曲线拟合否则保留已加载参数
     if (g_Raw.size() >= 2)
         Fit();
 
-    g_Dirty = false;
     SetStatus("loaded %d keys, %d points", loaded, (int)g_Raw.size());
 }
 
+// 将当前曲线参数与原始采样点以YAML格式持久化至存储文件
 bool SaveToFile()
 {
     if (g_File.empty())
@@ -362,8 +298,8 @@ bool SaveToFile()
 
     EnsureDir(StorageDirNoSlash());
 
-    FILE *f = nullptr;
-    if (fopen_s(&f, g_File.c_str(), "wb") != 0 || !f)
+    FILE *f = rui::OpenUtf8File(g_File, L"wb");
+    if (!f)
     {
         SetStatus("save failed: cannot open file");
         return false;
@@ -388,16 +324,14 @@ bool SaveToFile()
 
     fclose(f);
 
-    g_Dirty = false;
     SetStatus("saved %d points", (int)g_Raw.size());
     return true;
 }
 
-// ---------------------------------------------------------------------------
-// 拟合
-// ---------------------------------------------------------------------------
-
-// 拟合折线：两端点固定在 pwm_min / pwm_max 上，x 由拟合决定
+// ----------------------------------------------------------------------------
+// 分段曲线生成与数值优化拟合
+// ----------------------------------------------------------------------------
+// 依据当前Curve参数生成六点分段折线顶点并按推力和PWM排序
 void BuildFitPoints()
 {
     g_Fit.clear();
@@ -405,15 +339,17 @@ void BuildFitPoints()
     const double ne = g_Curve.nt_end, nm = g_Curve.nt_mid;
     const double pm = g_Curve.pt_mid, pe = g_Curve.pt_end;
 
+    // 四个推力断点绝对值之和过小时视为无效曲线并清空拟合点
     if (std::fabs(ne) + std::fabs(nm) + std::fabs(pm) + std::fabs(pe) < 0.001)
         return;
 
-    g_Fit.push_back({ (float)ne, g_Curve.pwm_min });   // 与下限的交点
+    g_Fit.push_back({ (float)ne, g_Curve.pwm_min });
     g_Fit.push_back({ (float)nm, (float)g_Curve.np_mid });
+    // 在零推力处同时插入正负起始PWM点以表达死区阶跃跳变
     g_Fit.push_back({ 0.0f,      (float)g_Curve.np_ini });
     g_Fit.push_back({ 0.0f,      (float)g_Curve.pp_ini });
     g_Fit.push_back({ (float)pm, (float)g_Curve.pp_mid });
-    g_Fit.push_back({ (float)pe, g_Curve.pwm_max });   // 与上限的交点
+    g_Fit.push_back({ (float)pe, g_Curve.pwm_max });
 
     std::sort(g_Fit.begin(), g_Fit.end(), [](const Pt &a, const Pt &b) {
         if (a.x != b.x) return a.x < b.x;
@@ -421,7 +357,7 @@ void BuildFitPoints()
     });
 }
 
-// 黄金分割一维极小
+// 使用黄金分割法在单峰区间内迭代求取一维函数的最小值点
 template <class F>
 double GoldenMin(F f, double lo, double hi, int iters)
 {
@@ -438,7 +374,7 @@ double GoldenMin(F f, double lo, double hi, int iters)
     return 0.5 * (a + b);
 }
 
-// 先等距粗扫，再在最优点附近细化：SSE 多峰时不会落进坏谷
+// 先等距粗采样定位极小值邻域再调用GoldenMin局部精搜
 template <class F>
 double MinimiseCoarse(F f, double lo, double hi, int samples)
 {
@@ -460,17 +396,16 @@ double MinimiseCoarse(F f, double lo, double hi, int samples)
     const double b = std::min(hi, best + step);
     return GoldenMin(f, a, b, 24);
 }
-// 单侧拟合结果（u 为镜像后的坐标：u = sign * x ≥ 0）
+// 保存单侧推力曲线的端点、拐点、拐点PWM及残差平方和
 struct SideFit
 {
-    double end = 0.0;    // 端点 u（对应 pwm_min / pwm_max）
-    double mid = 0.0;    // 拐点 u
-    double val = 0.0;    // 拐点 PWM
+    double end = 0.0;
+    double mid = 0.0;
+    double val = 0.0;
     double sse = 1e300;
 };
 
-// 一侧 = 两段折线：(end, edgeVal) → (mid, val) → (0, iniVal)
-// 固定 (end, mid) 时 val 有闭式最小二乘解
+// 将指定符号侧采样点映射至正半轴并拟合两段线性曲线参数
 SideFit FitSide(const std::vector<Pt> &raw, int sign, double edgeVal, double iniVal)
 {
     SideFit r;
@@ -478,6 +413,7 @@ SideFit FitSide(const std::vector<Pt> &raw, int sign, double edgeVal, double ini
     std::vector<Pt> pts;
     for (const auto &p : raw)
     {
+        // 通过sign将负侧或正侧坐标统一折算到非负区间u以便复用拟合逻辑
         const double u = sign * (double)p.x;
         if (u >= -1e-6)
             pts.push_back({ (float)u, p.y });
@@ -486,9 +422,9 @@ SideFit FitSide(const std::vector<Pt> &raw, int sign, double edgeVal, double ini
     const double lo = std::min(edgeVal, iniVal);
     const double hi = std::max(edgeVal, iniVal);
 
+    // 单侧有效点不足两个时直接构造默认端点与拐点并返回零残差
     if (pts.size() < 2)
     {
-        // 数据太少：给一条直线
         double umax = 0.5;
         for (const auto &p : pts) umax = std::max(umax, (double)p.x);
 
@@ -503,20 +439,21 @@ SideFit FitSide(const std::vector<Pt> &raw, int sign, double edgeVal, double ini
     for (const auto &p : pts) umax = std::max(umax, (double)p.x);
     const double span = std::max(umax, 0.5);
 
-    const double endLo = umax;                                   // 端点不内缩
-    const double endHi = umax + std::max(0.25 * span, 0.05);     // 外推上限：跨度 1/4
+    const double endLo = std::max(umax, 0.02);
+    const double endHi = endLo + std::max(0.25 * span, 0.05);
     const double midLo = 0.005;
-    const double midHi = std::max(midLo + 0.01, endHi - 0.02);
 
-    // 给定 (end, mid) → val 的闭式解 + SSE
-    auto solveVal = [&](double e, double m, double &valOut) -> double {
-        // 节点顺序要求：0 < mid < end（u 空间）
+    auto clampMid = [](double e, double m) -> double {
         double mm = std::min(m, e - 0.02);
         if (mm <= 1e-4)
             mm = std::max(0.005, e * 0.5);
+        return std::clamp(mm, 0.005, std::max(0.005, e - 0.005));
+    };
 
-        // 段 1：[0, mid] 从零点侧的 iniVal 到拐点 val（靠近零点的陡段）
-        // 段 2：[mid, end] 从拐点 val 到端点 edgeVal（远离零点的缓段）
+    // 固定e与m后通过线性最小二乘法求解并限幅最优拐点PWM
+    auto solveVal = [&](double e, double m, double &valOut) -> double {
+        const double mm = clampMid(e, m);
+
         double num = 0.0, den = 0.0;
         for (const auto &p : pts)
         {
@@ -539,7 +476,7 @@ SideFit FitSide(const std::vector<Pt> &raw, int sign, double edgeVal, double ini
         }
 
         valOut = (den > 1e-12) ? (num / den) : iniVal;
-        valOut = std::clamp(valOut, lo, hi);       // 单调性约束
+        valOut = std::clamp(valOut, lo, hi);
 
         double sse = 0.0;
         for (const auto &p : pts)
@@ -554,6 +491,7 @@ SideFit FitSide(const std::vector<Pt> &raw, int sign, double edgeVal, double ini
         return sse;
     };
 
+    // 外层优化拐点m内层联动优化端点e形成嵌套一维极小化搜索
     auto sseOfMid = [&](double m) -> double {
         double v = 0.0;
         auto sseOfEnd = [&](double e) { return solveVal(e, m, v); };
@@ -568,28 +506,29 @@ SideFit FitSide(const std::vector<Pt> &raw, int sign, double edgeVal, double ini
     const double sseBest = solveVal(eBest, mBest, vBest);
 
     r.end = eBest;
-    r.mid = std::min(mBest, eBest - 0.02);
+    r.mid = clampMid(eBest, mBest);
     r.val = vBest;
     r.sse = sseBest;
     return r;
 }
 
+// 按零推力及中位PWM划分正负两侧采样点并准备死区拟合初始参数
 void Fit()
 {
     if (g_Raw.size() < 2)
         return;
 
+    SanitizeLimits();
     SortRaw();
 
     const double mid = g_Curve.default_pwm;
     const double pmin = g_Curve.pwm_min;
     const double pmax = g_Curve.pwm_max;
 
-    // x = 0 处可能有两个测量值（磁滞：反向残余 / 正向启动），
-    // 按中位分到各自半轴，否则会成为对方的离群点
     std::vector<Pt> neg, pos;
     for (const auto &pt : g_Raw)
     {
+        // 零推力附近的点依据y与default_pwm的大小关系归入负侧或正侧
         if (std::fabs((double)pt.x) < 1e-6)
         {
             if ((double)pt.y <= mid) neg.push_back(pt);
@@ -599,9 +538,6 @@ void Fit()
         else                  pos.push_back(pt);
     }
 
-    // ---- 死区上下沿：由零点附近的实测输出决定 ----
-    // 同一推力下重复测量（磁滞）会给出两个值：反向残余与正向启动。
-    // 因此按中位分侧：低于中位的归反向组取最大，高于中位的归正向组取最小。
     const double eps = 0.02;
 
     double np_ini = mid - 10.0;
@@ -619,7 +555,7 @@ void Fit()
         }
     }
 
-    // 附近没有样本时，退回该侧最近的一个点
+    // 零点附近无采样点时，回退选取正负两侧最接近零点的样本作为初值
     if (!hasNegNear || !hasPosNear)
     {
         double bestNeg = 1e30, bestPos = 1e30;
@@ -640,13 +576,17 @@ void Fit()
         if (!hasPosNear && bestPos < 1e29) pp_ini = yPos;
     }
 
-    np_ini = std::clamp(np_ini, pmin, mid - 1.0);
-    pp_ini = std::clamp(pp_ini, mid + 1.0, pmax);
+    // 将正负死区初始阈值限制在 mid 两侧安全区间内，防止区间交叉
+    const double negHi = std::max(pmin, mid - 1.0);
+    const double posLo = std::min(pmax, mid + 1.0);
+    np_ini = std::clamp(np_ini, pmin, negHi);
+    pp_ini = std::clamp(pp_ini, posLo, pmax);
 
+    // 对正负半轴分别执行单侧拟合，负半轴时间参数需取反还原符号
     const SideFit nf = FitSide(neg, -1, pmin, np_ini);
     const SideFit pf = FitSide(pos, +1, pmax, pp_ini);
 
-    if (GetEnv("ROBOTUI_FIT_DEBUG"))
+    if (rui::HasEnv("ROBOTUI_FIT_DEBUG"))
         RUI_LOG_INFO("fit: np_ini=%.1f np_mid=%.1f nt_mid=%.3f | pp_ini=%.1f pp_mid=%.1f pt_mid=%.3f | sse=%.1f",
                      np_ini, nf.val, -nf.mid, pp_ini, pf.val, pf.mid, nf.sse + pf.sse);
 
@@ -662,12 +602,9 @@ void Fit()
     g_Curve.pp_mid = (float)pf.val;
 
     BuildFitPoints();
-    g_Dirty = true;
 }
-// ---------------------------------------------------------------------------
-// 视图
-// ---------------------------------------------------------------------------
 
+// 依据采样点与曲线边界自动计算留白并重置绘图区视野范围
 void AutoFitView()
 {
     if (g_Raw.empty())
@@ -699,59 +636,30 @@ void AutoFitView()
     g_YMin = ymin - padY; g_YMax = ymax + padY;
 }
 
-// ---------------------------------------------------------------------------
-// 交互
-// ---------------------------------------------------------------------------
-
-constexpr float kHitRadius = 8.0f;
-
-int HitTestPoint(const ImVec2 &mouse)
-{
-    int   best = -1;
-    float bestDist = kHitRadius;
-
-    for (int i = 0; i < (int)g_Raw.size(); ++i)
-    {
-        const ImVec2 p = ImPlot::PlotToPixels((double)g_Raw[(size_t)i].x,
-                                              (double)g_Raw[(size_t)i].y);
-        const float dx = p.x - mouse.x;
-        const float dy = p.y - mouse.y;
-        const float d  = std::sqrt(dx * dx + dy * dy);
-        if (d < bestDist)
-        {
-            bestDist = d;
-            best = i;
-        }
-    }
-    return best;
-}
-
-// ---------------------------------------------------------------------------
-// 图上的坐标标记（min / max / default）与交互
-// ---------------------------------------------------------------------------
-
+// ----------------------------------------------------------------------------
+// 交互状态与编辑句柄定义
+// ----------------------------------------------------------------------------
+// 定义推力曲线图上可被选中或拖拽的交互句柄类型
 enum class Handle { None, Point, Min, Max, Def };
+// 定义鼠标左键在绘图区按下后的当前交互模式
 enum class LeftMode { None, DragPoint, DragHandle, Pan };
 
 LeftMode g_LeftMode  = LeftMode::None;
-Handle   g_HoverH    = Handle::None;   // 光标下的东西
-Handle   g_SelectedH = Handle::None;   // 正在编辑/选中的东西
-int      g_SelIndex  = -1;             // Point 时的下标
-float    g_PressTime = 0.0f;
+Handle   g_HoverH    = Handle::None;
+Handle   g_SelectedH = Handle::None;
+int      g_SelIndex  = -1;
 bool     g_Dragging  = false;
 bool     g_PanMoved  = false;
 
-// 输入框状态
 bool   g_EditOpen = false;
-bool   g_OpenEditorNext = false;   // 请求在父窗口里打开输入框
-bool   g_FocusEdit      = false;   // 打开后自动聚焦到第一个输入框
-bool   g_FocusSecond    = false;   // Tab 切到第二个输入框
-bool   g_PendingCommit  = false;   // 有改动等待 Enter 提交（Fit + Save）
+bool   g_OpenEditorNext = false;
+bool   g_FocusEdit      = false;
+bool   g_FocusSecond    = false;
+bool   g_PendingCommit  = false;
 ImVec2 g_EditPos;
 double g_EditT = 0.0;
 double g_EditP = 0.0;
 
-// 标记（min/max/def）的手柄位置：绘图区右侧
 constexpr float kHandleSize = 13.0f;
 
 void RequestFitAndSave();
@@ -759,6 +667,10 @@ void RefitOnly();
 void PushUndo();
 void UndoLast();
 
+// ----------------------------------------------------------------------------
+// 绘图坐标换算与点位编辑
+// ----------------------------------------------------------------------------
+// 计算当前坐标窗口对应的屏幕像素矩形并校验最小有效尺寸
 bool PlotRect(ImVec2 &outMin, ImVec2 &outMax)
 {
     const ImVec2 bl = ImPlot::PlotToPixels(g_XMin, g_YMin);
@@ -768,7 +680,8 @@ bool PlotRect(ImVec2 &outMin, ImVec2 &outMax)
     return (outMax.x - outMin.x) > 8.0f && (outMax.y - outMin.y) > 8.0f;
 }
 
-ImVec2 HandlePos(Handle h, const ImVec2 &rectMin, const ImVec2 &rectMax)
+// 计算最小、最大或默认 PWM 水平线右侧手柄的像素坐标
+ImVec2 HandlePos(Handle h, const ImVec2 &rectMax)
 {
     const float x = rectMax.x - kHandleSize - 4.0f;
     double y = 0.0;
@@ -781,6 +694,7 @@ ImVec2 HandlePos(Handle h, const ImVec2 &rectMin, const ImVec2 &rectMax)
     return ImVec2(x, p.y);
 }
 
+// 在 8 像素半径内检索距离鼠标光标最近的原始采样点索引
 int PickPoint(const ImVec2 &mouse)
 {
     int   best = -1;
@@ -802,7 +716,7 @@ int PickPoint(const ImVec2 &mouse)
     return best;
 }
 
-// 输入框的锚点：贴着点/手柄，避免盖住它
+// 计算数值编辑弹窗的锚点位置并约束在绘图区边界以内
 ImVec2 AnchorFor(Handle h, int index, const ImVec2 &rectMin, const ImVec2 &rectMax)
 {
     ImVec2 p;
@@ -810,19 +724,24 @@ ImVec2 AnchorFor(Handle h, int index, const ImVec2 &rectMin, const ImVec2 &rectM
         p = ImPlot::PlotToPixels((double)g_Raw[(size_t)index].x,
                                  (double)g_Raw[(size_t)index].y);
     else
-        p = HandlePos(h, rectMin, rectMax);
+        p = HandlePos(h, rectMax);
 
-    const float w = 190.0f;      // 输入框大致宽度
+    const float w = 190.0f;
     ImVec2 a(p.x + 18.0f, p.y - 14.0f);
 
-    if (h != Handle::Point)       // 手柄在右边，输入框放左边免得超出窗口
+    if (h != Handle::Point)
         a.x = p.x - w - 30.0f;
 
-    a.x = std::clamp(a.x, rectMin.x + 4.0f, rectMax.x - w);
-    a.y = std::clamp(a.y, rectMin.y + 4.0f, rectMax.y - 46.0f);
+    const float minX = rectMin.x + 4.0f;
+    const float maxX = std::max(minX, rectMax.x - w);
+    const float minY = rectMin.y + 4.0f;
+    const float maxY = std::max(minY, rectMax.y - 46.0f);
+    a.x = std::clamp(a.x, minX, maxX);
+    a.y = std::clamp(a.y, minY, maxY);
     return a;
 }
 
+// 按鼠标像素位移与绘图区尺寸的比例平移当前坐标视野
 void PanBy(const ImVec2 &delta, const ImVec2 &size)
 {
     if (size.x < 1.0f || size.y < 1.0f)
@@ -831,12 +750,12 @@ void PanBy(const ImVec2 &delta, const ImVec2 &size)
     const double dx = (g_XMax - g_XMin) * delta.x / size.x;
     const double dy = (g_YMax - g_YMin) * delta.y / size.y;
 
+    // 屏幕像素 Y 轴向下而绘图坐标向上，故 Y 轴偏移需反向叠加
     g_XMin -= dx; g_XMax -= dx;
     g_YMin += dy; g_YMax += dy;
 }
 
-// 只准备数据；真正 OpenPopup 必须在父窗口里调用
-// （BeginPlot 内部是子窗口，ID 域不同，否则弹窗永远不出现）
+// 选中目标句柄并初始化数值编辑弹窗的位置与待编辑字段
 void PrepareEditor(Handle h, int index, const ImVec2 &mouse)
 {
     g_SelectedH = h;
@@ -854,7 +773,7 @@ void PrepareEditor(Handle h, int index, const ImVec2 &mouse)
     else if (h == Handle::Def)  { g_EditT = 0.0; g_EditP = g_Curve.default_pwm; }
 }
 
-// 把编辑框里的值写回
+// 记录撤销快照并将弹窗编辑值限幅应用到点位或 PWM 参数
 void ApplyEdit()
 {
     PushUndo();
@@ -867,9 +786,9 @@ void ApplyEdit()
         const float nx = g_Raw[(size_t)g_SelIndex].x;
         const float ny = g_Raw[(size_t)g_SelIndex].y;
 
+        // 重排采样点后原索引失效，需按坐标重新匹配选中点索引
         SortRaw();
 
-        // 排序后下标可能变了，按刚写入的坐标重新定位，保证继续编辑的是同一个点
         for (int i = 0; i < (int)g_Raw.size(); ++i)
             if (g_Raw[(size_t)i].x == nx && g_Raw[(size_t)i].y == ny)
             {
@@ -883,6 +802,7 @@ void ApplyEdit()
     else if (g_SelectedH == Handle::Min)
     {
         g_Curve.pwm_min = (float)std::clamp(g_EditP, 0.0, 3000.0);
+        // 调整上下限时强制维持 pwm_max 严格大于 pwm_min 的约束
         if (g_Curve.pwm_max <= g_Curve.pwm_min) g_Curve.pwm_max = g_Curve.pwm_min + 1.0f;
     }
     else if (g_SelectedH == Handle::Max)
@@ -895,20 +815,19 @@ void ApplyEdit()
         g_Curve.default_pwm = (float)std::clamp(g_EditP, 0.0, 3000.0);
     }
 
-    g_Dirty = true;
     RequestFitAndSave();
 }
 
-// 只重算拟合曲线（让线上的变化立刻可见），不落盘
+// 采样点不少于两个时重算拟合参数并重建拟合曲线点集
 void RefitOnly()
 {
     if (g_Raw.size() >= 2)
         Fit();
 
     BuildFitPoints();
-    g_Dirty = true;
 }
 
+// 执行曲线重拟合、更新显示点集并将曲线配置保存至文件
 void RequestFitAndSave()
 {
     if (g_Raw.size() >= 2)
@@ -918,13 +837,10 @@ void RequestFitAndSave()
     SaveToFile();
 }
 
-// ---------------------------------------------------------------------------
-// 交互
-// ---------------------------------------------------------------------------
-// ---------------------------------------------------------------------------
-// 撤销
-// ---------------------------------------------------------------------------
-
+// ----------------------------------------------------------------------------
+// 撤销栈与拟合持久化
+// ----------------------------------------------------------------------------
+// 封装原始采样点与曲线参数的完整状态快照以支持撤销
 struct Snapshot
 {
     std::vector<Pt> raw;
@@ -933,6 +849,7 @@ struct Snapshot
 
 std::vector<Snapshot> g_Undo;
 
+// 保存当前编辑快照到撤销栈并限制历史记录上限为 64 步
 void PushUndo()
 {
     g_Undo.push_back({ g_Raw, g_Curve });
@@ -940,6 +857,7 @@ void PushUndo()
         g_Undo.erase(g_Undo.begin());
 }
 
+// 弹出最近快照恢复编辑状态、清除选中并触发拟合保存
 void UndoLast()
 {
     if (g_Undo.empty())
@@ -954,32 +872,19 @@ void UndoLast()
     RequestFitAndSave();
 }
 
-// ---------------------------------------------------------------------------
-// 交互（Blender / Unity / Photoshop 曲线编辑器的通行操作）
-//   单击点      选中
-//   拖动点      直接移动
-//   双击点      数值编辑
-//   单击空白    取消选择
-//   双击空白    加点并数值编辑
-//   右键点      删除
-//   Delete      删除选中
-//   方向键      微调（Shift ×10）
-//   空白拖动 / 中键拖动   平移
-//   滚轮        缩放
-//   Ctrl+Z      撤销
-// ---------------------------------------------------------------------------
-
+// ----------------------------------------------------------------------------
+// 绘图区鼠标与键盘输入处理
+// ----------------------------------------------------------------------------
+// 处理绘图区的撤销删除微调快捷键、滚轮缩放及左键拖拽平移
 void HandlePlotInput()
 {
     const ImVec2 mouse = ImGui::GetIO().MousePos;
     const ImVec2 delta = ImGui::GetIO().MouseDelta;
 
-    // ---- 撤销 / 取消 ----
     if (ImGui::IsKeyPressed(ImGuiKey_Z) &&
         (ImGui::GetIO().KeyCtrl || ImGui::GetIO().KeySuper))
         UndoLast();
 
-    // ---- 命中测试 ----
     ImVec2 rectMin, rectMax;
     const bool hasRect = PlotRect(rectMin, rectMax);
     const bool inside  = hasRect &&
@@ -989,6 +894,7 @@ void HandlePlotInput()
     if (!inside)
     {
         g_HoverH = Handle::None;
+        // 鼠标移出绘图区且左键已松开时提交未完成的拖拽并复位模式
         if (!ImGui::IsMouseDown(ImGuiMouseButton_Left))
         {
             if (g_Dragging) { RequestFitAndSave(); }
@@ -998,6 +904,7 @@ void HandlePlotInput()
         return;
     }
 
+    // 数值编辑弹窗打开时需屏蔽滚轮缩放与画布点击以防误操作
     const bool popupOpen = ImGui::IsPopupOpen("##edit");
 
     const int    hoverIdx = PickPoint(mouse);
@@ -1012,7 +919,7 @@ void HandlePlotInput()
         const Handle marks[3] = { Handle::Min, Handle::Max, Handle::Def };
         for (Handle h : marks)
         {
-            const ImVec2 hp = HandlePos(h, rectMin, rectMax);
+            const ImVec2 hp = HandlePos(h, rectMax);
             if (std::fabs(mouse.x - hp.x) <= kHandleSize * 0.75f &&
                 std::fabs(mouse.y - hp.y) <= kHandleSize * 0.75f)
             {
@@ -1026,14 +933,13 @@ void HandlePlotInput()
 
     const ImVec2 plotSize(rectMax.x - rectMin.x, rectMax.y - rectMin.y);
 
-    // ---- 中键平移 ----
     if (ImGui::IsMouseDragging(ImGuiMouseButton_Middle, 0.0f))
         PanBy(delta, plotSize);
 
-    // ---- 滚轮缩放 ----
     const float wheel = ImGui::GetIO().MouseWheel;
     if (wheel != 0.0f && !popupOpen)
     {
+        // 以鼠标所在绘图坐标为不动点对四条视野边界进行等比缩放
         const ImPlotPoint m = ImPlot::PixelsToPlot(mouse);
         const double k = (wheel > 0.0f) ? 0.85 : 1.0 / 0.85;
 
@@ -1043,7 +949,6 @@ void HandlePlotInput()
         g_YMax = m.y + (g_YMax - m.y) * k;
     }
 
-    // ---- 方向键微调选中点 ----
     if (g_SelectedH == Handle::Point && g_SelIndex >= 0 && g_SelIndex < (int)g_Raw.size())
     {
         const float kx = ImGui::GetIO().KeyShift ? 0.10f : 0.01f;
@@ -1061,13 +966,21 @@ void HandlePlotInput()
             Pt &pt = g_Raw[(size_t)g_SelIndex];
             pt.x = std::clamp(pt.x + dx, -20.0f, 20.0f);
             pt.y = std::clamp(pt.y + dy, 0.0f, 3000.0f);
+            const float nx = pt.x;
+            const float ny = pt.y;
+            // 微调排序后重寻选中点索引并设置延迟提交，避免连续按键频繁写盘
             SortRaw();
+            for (int i = 0; i < (int)g_Raw.size(); ++i)
+                if (g_Raw[(size_t)i].x == nx && g_Raw[(size_t)i].y == ny)
+                {
+                    g_SelIndex = i;
+                    break;
+                }
             RefitOnly();
             g_PendingCommit = true;
         }
     }
 
-    // ---- Delete 删除选中 ----
     if (ImGui::IsKeyPressed(ImGuiKey_Delete) &&
         g_SelectedH == Handle::Point && g_SelIndex >= 0 && g_SelIndex < (int)g_Raw.size())
     {
@@ -1079,10 +992,8 @@ void HandlePlotInput()
         g_PendingCommit = true;
     }
 
-    // ---- 左键按下 ----
     if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !popupOpen)
     {
-        g_PressTime = (float)ImGui::GetTime();
         g_PanMoved  = false;
         g_Dragging  = false;
 
@@ -1090,7 +1001,7 @@ void HandlePlotInput()
         {
             g_SelectedH = Handle::Point;
             g_SelIndex  = hoverIdx;
-            g_LeftMode  = LeftMode::DragPoint;   // 直接拖，不用等
+            g_LeftMode  = LeftMode::DragPoint;
         }
         else if (hovered != Handle::None)
         {
@@ -1103,7 +1014,6 @@ void HandlePlotInput()
         }
     }
 
-    // ---- 拖动 ----
     if (ImGui::IsMouseDown(ImGuiMouseButton_Left))
     {
         const ImPlotPoint m = ImPlot::PixelsToPlot(mouse);
@@ -1111,6 +1021,7 @@ void HandlePlotInput()
         if (g_LeftMode == LeftMode::DragPoint && g_SelIndex >= 0 &&
             g_SelIndex < (int)g_Raw.size())
         {
+            // 超过 2 像素拖拽阈值才压入撤销快照，防止普通点击污染撤销栈
             if (!g_Dragging && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 2.0f))
             {
                 PushUndo();
@@ -1121,7 +1032,6 @@ void HandlePlotInput()
             {
                 g_Raw[(size_t)g_SelIndex].x = (float)std::clamp(m.x, -20.0, 20.0);
                 g_Raw[(size_t)g_SelIndex].y = (float)std::clamp(m.y, 0.0, 3000.0);
-                g_Dirty = true;
             }
         }
         else if (g_LeftMode == LeftMode::DragHandle)
@@ -1138,7 +1048,6 @@ void HandlePlotInput()
                 if (g_SelectedH == Handle::Min)      g_Curve.pwm_min = v;
                 else if (g_SelectedH == Handle::Max) g_Curve.pwm_max = v;
                 else if (g_SelectedH == Handle::Def) g_Curve.default_pwm = v;
-                g_Dirty = true;
             }
         }
         else if (g_LeftMode == LeftMode::Pan && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f))
@@ -1148,17 +1057,30 @@ void HandlePlotInput()
         }
     }
 
-    // ---- 松开 ----
     if (ImGui::IsMouseReleased(ImGuiMouseButton_Left))
     {
         if (g_Dragging)
         {
-            RefitOnly();                 // 松手立刻重算拟合线
-            g_PendingCommit = true;      // 落盘仍等 Enter
+            const bool trackPoint = (g_SelectedH == Handle::Point &&
+                                     g_SelIndex >= 0 && g_SelIndex < (int)g_Raw.size());
+            const float nx = trackPoint ? g_Raw[(size_t)g_SelIndex].x : 0.0f;
+            const float ny = trackPoint ? g_Raw[(size_t)g_SelIndex].y : 0.0f;
+            // 松开左键后重算拟合与选中点索引，并标记待提交状态延后保存
+            RefitOnly();
+            if (trackPoint)
+            {
+                for (int i = 0; i < (int)g_Raw.size(); ++i)
+                    if (g_Raw[(size_t)i].x == nx && g_Raw[(size_t)i].y == ny)
+                    {
+                        g_SelIndex = i;
+                        break;
+                    }
+            }
+            g_PendingCommit = true;
         }
         else if (g_LeftMode == LeftMode::Pan && !g_PanMoved)
         {
-            g_SelectedH = Handle::None;    // 单击空白 = 取消选择
+            g_SelectedH = Handle::None;
             g_SelIndex  = -1;
         }
 
@@ -1166,7 +1088,6 @@ void HandlePlotInput()
         g_LeftMode = LeftMode::None;
     }
 
-    // ---- 右键删除 ----
     if (!popupOpen && hovered == Handle::Point &&
         ImGui::IsMouseClicked(ImGuiMouseButton_Right))
     {
@@ -1178,7 +1099,6 @@ void HandlePlotInput()
         g_PendingCommit = true;
     }
 
-    // ---- 双击：点 → 数值编辑；空白 → 加点 + 数值编辑 ----
     if (!popupOpen && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
     {
         int editIdx = -1;
@@ -1190,16 +1110,15 @@ void HandlePlotInput()
         else if (hovered == Handle::None)
         {
             const ImPlotPoint m = ImPlot::PixelsToPlot(mouse);
+            const float nx = (float)std::clamp(m.x, -20.0, 20.0);
+            const float ny = (float)std::clamp(m.y, 0.0, 3000.0);
             PushUndo();
-            g_Raw.push_back({ (float)std::clamp(m.x, -20.0, 20.0),
-                              (float)std::clamp(m.y, 0.0, 3000.0) });
+            g_Raw.push_back({ nx, ny });
             SortRaw();
 
-            const float nx = (float)std::clamp(m.x, -20.0, 20.0);
+            // SortRaw 重排后点索引会变化，按坐标回查新插入点以绑定弹窗编辑
             for (int i = 0; i < (int)g_Raw.size(); ++i)
-                if (g_Raw[(size_t)i].x == nx) { editIdx = i; }
-
-            g_Dirty = true;
+                if (g_Raw[(size_t)i].x == nx && g_Raw[(size_t)i].y == ny) { editIdx = i; break; }
         }
 
         if (editIdx >= 0)
@@ -1221,11 +1140,10 @@ void HandlePlotInput()
     }
 }
 
-
-// ---------------------------------------------------------------------------
-// 绘图
-// ---------------------------------------------------------------------------
-
+// ----------------------------------------------------------------------------
+// 曲线绘图与交互渲染
+// ----------------------------------------------------------------------------
+// 绑定宿主 ImPlot 上下文并绘制推力曲线、控制柄、状态提示及坐标弹窗
 void DrawPlot()
 {
     const RuiHostApi *api = rui::Host();
@@ -1235,10 +1153,9 @@ void DrawPlot()
         return;
     }
 
+    // 绑定宿主 ImPlot 上下文并缓存默认样式，退出前还原以避免样式污染宿主
     ImPlot::SetCurrentContext((ImPlotContext *)api->implot_context);
 
-    // 高对比样式（宿主不用 ImPlot，直接改共享上下文；退出时还原）。
-    // 颜色每帧从当前主题重新取，主题切换（含浅色）立刻生效。
     static ImPlotStyle s_HostStyle;
     static bool        s_HostCaptured = false;
     if (!s_HostCaptured)
@@ -1282,9 +1199,9 @@ void DrawPlot()
     ImPlot::SetupAxes("Thrust (norm.)", "PWM", ImPlotAxisFlags_Lock, ImPlotAxisFlags_Lock);
     ImPlot::SetupAxesLimits(g_XMin, g_XMax, g_YMin, g_YMax, ImPlotCond_Always);
 
-    // ---- 拟合折线 ----
     if (g_Fit.size() >= 2)
     {
+        // 复用静态缓冲区转换拟合点集，避免每帧渲染重复触发堆内存分配
         static std::vector<float> fx, fy;
         fx.clear(); fy.clear();
         for (const auto &pt : g_Fit) { fx.push_back(pt.x); fy.push_back(pt.y); }
@@ -1293,7 +1210,6 @@ void DrawPlot()
         ImPlot::PlotLine("fit", fx.data(), fy.data(), (int)fx.size());
     }
 
-    // ---- 采样点 ----
     if (!g_Raw.empty())
     {
         static std::vector<float> rx, ry;
@@ -1311,7 +1227,6 @@ void DrawPlot()
     ImDrawList *draw = ImGui::GetWindowDrawList();
     ImPlot::PushPlotClipRect();
 
-    // ---- 拟合线上的节点坐标（实时刷新） ----
     {
         const float fs = ImGui::GetFontSize();
 
@@ -1325,7 +1240,6 @@ void DrawPlot()
             const ImVec2 ts = ImGui::CalcTextSize(buf);
             ImVec2 tp(sp.x + 8.0f, sp.y - fs - 4.0f);
 
-            // 贴边时挪进来，避免被裁掉
             tp.x = std::min(tp.x, rectMax.x - ts.x - 4.0f);
             tp.y = std::max(tp.y, rectMin.y + 2.0f);
 
@@ -1336,7 +1250,6 @@ void DrawPlot()
         }
     }
 
-    // ---- min / max / default 标记线 + 手柄 ----
     if (hasRect)
     {
         struct Mark { Handle h; ImU32 color; const char *label; float value; };
@@ -1353,7 +1266,7 @@ void DrawPlot()
 
             draw->AddLine(ImVec2(rectMin.x, left.y), ImVec2(rectMax.x, right.y), mk.color, 1.0f);
 
-            const ImVec2 hp = HandlePos(mk.h, rectMin, rectMax);
+            const ImVec2 hp = HandlePos(mk.h, rectMax);
             const bool   hot = (g_HoverH == mk.h) || (g_SelectedH == mk.h);
 
             const ImU32 fill = hot ? ui::Color::Text() : mk.color;
@@ -1369,7 +1282,6 @@ void DrawPlot()
         }
     }
 
-    // ---- 点的高亮 ----
     if (g_SelIndex >= 0 && g_SelIndex < (int)g_Raw.size())
     {
         const ImVec2 p = ImPlot::PlotToPixels((double)g_Raw[(size_t)g_SelIndex].x,
@@ -1377,7 +1289,6 @@ void DrawPlot()
         draw->AddCircle(p, 9.0f, ui::Color::Accent(), 0, 2.0f);
     }
 
-    // ---- 空图提示 ----
     if (g_Raw.empty())
     {
         const ImVec2 c = ImPlot::PlotToPixels(0.0, (g_YMin + g_YMax) * 0.5);
@@ -1387,7 +1298,6 @@ void DrawPlot()
                       ui::Color::TextMuted(), hint);
     }
 
-    // ---- 左下角：待提交提示 / 保存状态 ----
     {
         const char *text;
         ImU32 color;
@@ -1413,13 +1323,14 @@ void DrawPlot()
 
     ImPlot::PopPlotClipRect();
 
+    // 在 EndPlot 之前处理绘图区输入，确保 ImPlot 坐标映射与悬停状态有效
     HandlePlotInput();
 
     ImPlot::EndPlot();
 
-    // ---- 鼠标旁的数值输入框 ----
     const bool isPoint = (g_SelectedH == Handle::Point);
 
+    // 在 EndPlot 之后延迟调用 OpenPopup，使弹窗与外层 ImGui ID 栈保持一致
     if (g_OpenEditorNext)
     {
         g_OpenEditorNext = false;
@@ -1432,7 +1343,6 @@ void DrawPlot()
     {
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(3.0f, 3.0f));
 
-        // 输入框绑定临时变量：打字期间图上的点不动，Enter 才生效
         if (isPoint && g_SelIndex >= 0 && g_SelIndex < (int)g_Raw.size())
         {
             ImGui::AlignTextToFramePadding();
@@ -1486,16 +1396,13 @@ void DrawPlot()
 
         ImGui::PopStyleVar();
 
-        // Enter：写数据 + Fit + Save
         if (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter))
         {
             ApplyEdit();
-            RequestFitAndSave();
             g_PendingCommit = false;
             ImGui::CloseCurrentPopup();
             g_EditOpen = false;
         }
-        // Esc：丢弃输入（数据未变）
         else if (ImGui::IsKeyPressed(ImGuiKey_Escape))
         {
             ImGui::CloseCurrentPopup();
@@ -1503,14 +1410,14 @@ void DrawPlot()
         }
         ImGui::EndPopup();
     }
+    // 点击弹窗外部关闭时同步复位 g_EditOpen 与当前选中状态
     else if (g_EditOpen)
     {
-        // 点到别处关闭：丢弃这次输入（数据本来就没变）
         g_EditOpen  = false;
         g_SelectedH = Handle::None;
+        g_SelIndex  = -1;
     }
 
-    // 没有弹窗时按 Enter：把拖动/删除/微调的改动统一 Fit + Save
     if (g_PendingCommit && !ImGui::IsPopupOpen("##edit") &&
         (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter)))
     {
@@ -1521,11 +1428,8 @@ void DrawPlot()
     ImPlot::GetStyle() = s_HostStyle;
 }
 
-// ---------------------------------------------------------------------------
-// 窗口主体：只有图，没有其他控件
-// ---------------------------------------------------------------------------
-
-void DrawEditor(void * /*user*/, int * /*open*/)
+// 插件窗口绘制回调，首次渲染时触发配置加载并驱动曲线绘图区更新
+void DrawEditor(void *  , int *  )
 {
     if (g_File.empty())
     {
@@ -1536,24 +1440,28 @@ void DrawEditor(void * /*user*/, int * /*open*/)
     DrawPlot();
 }
 
-} // namespace
+}
 
+// ----------------------------------------------------------------------------
+// 插件注册与宿主声明
+// ----------------------------------------------------------------------------
+// 向宿主注册 Thrust Curve Editor 插件信息、操作说明及窗口入口回调
 RUI_PLUGIN_SETUP("Thrust Curve Editor",
                  "Robot-UI",
-                 "推力曲线编辑器：在图上直接编辑推力→PWM 曲线，数据由插件自己保存到 plugins/data/thrust_curve.yaml。\n"
+                 "Thrust Curve Editor: interactively edit thrust-to-PWM curves on the plot. Data is saved by the plugin to plugins/data/thrust_curve.yaml.\n"
                  "\n"
-                 "操作：\n"
-                 "  双击空白   加点，并弹出 (thrust, pwm) 输入框\n"
-                 "  双击点     编辑该点坐标（Tab 切换输入框）\n"
-                 "  拖动点     移动；方向键微调（Shift ×10）\n"
-                 "  右键 / Del 删除点\n"
-                 "  min/max/def 右侧方块手柄  拖动改值，双击输入数值\n"
-                 "  Enter      拟合并保存（拖动后的改动也在此提交）\n"
-                 "  Ctrl+Z     撤销\n"
-                 "  滚轮       缩放；空白拖动或中键拖动平移\n"
+                 "Controls:\n"
+                 "  Double-click blank   Add a point and open the (thrust, pwm) input popup\n"
+                 "  Double-click point   Edit point coordinates (Tab switches fields)\n"
+                 "  Drag point           Move point; arrow keys nudge (Shift x10)\n"
+                 "  Right-click / Del    Delete point\n"
+                 "  min/max/def handles  Drag to adjust, double-click to type a value\n"
+                 "  Enter                Fit curve and save (also commits drag edits)\n"
+                 "  Ctrl+Z               Undo\n"
+                 "  Scroll / Drag blank  Zoom / pan (or middle-mouse drag)\n"
                  "\n"
-                 "模型：一个死区 + 正负半轴各两段折线，端点固定在 pwm_min / pwm_max，"
-                 "拐点与死区边界由最小二乘拟合得到，正反两侧互不对称约束。",
+                 "Model: one deadband + two piecewise-linear segments on each half-axis, with endpoints fixed at pwm_min / pwm_max. "
+                 "Knee points and deadband boundaries are fitted by least squares without forcing symmetry.",
                  ROBOTUI_PLUGIN_HOST_VERSION)
 {
     const RuiHostApi *api = rui::Host();
@@ -1567,5 +1475,4 @@ RUI_PLUGIN_SETUP("Thrust Curve Editor",
 
 RUI_PLUGIN_IMGUI_SUPPORT()
 
-// 声明可安全卸载：宿主停用时会真正 FreeLibrary 并归还内存
 RUI_PLUGIN_DECLARE_FLAGS(RUI_PLUGIN_FLAG_SAFE_UNLOAD)

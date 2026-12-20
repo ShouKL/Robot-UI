@@ -1,31 +1,25 @@
 // ============================================================================
-// mavlink.cpp — MAVLink v2 GCS / telemetry plugin for Robot-UI
-// ----------------------------------------------------------------------------
-// Functional version:
-//   - comm-configured UDP / TCP client / serial link (GCS side)
-//   - MAVLink 2 parser built from the official common.xml dialect
-//   - GCS heartbeat and link statistics
-//   - MAVLink-specific settings inside the host's Protocol editor type page
-//   - Protocol dictionary + message-level read/send callbacks (no field/action schema)
-//   - Registers protocol type "mavlink"; settings live in the .protocol YAML
-//
-// The generated C headers live in plugins/mavlink/deps/mavlink_c and are produced from the
-// official mavlink/mavlink repository (common.xml + standard.xml + minimal.xml).
+// File   : plugins/mavlink/mavlink.cpp
+// Module : Plugin / Protocol
+// Brief  : 实现 MAVLink 2 协议插件，支持网络/串口收发、心跳维护及状态界面展示
+// Details:
+//   - 以 State 维护连接、端点、收发统计与 latestMessages 缓存，支持 Winsock UDP/TCP 及串口通信
+//   - 通过 PollTransport、ConsumeReceived 与 HandleMessage 解析消息并周期发送心跳包
+//   - 提供 DrawConnection 视图展示状态及 PickDialectXml 选取方言 XML，在关闭钩子中清理 Socket
 // ============================================================================
-
 #define WIN32_LEAN_AND_MEAN
-#include <winsock2.h>
-#include <ws2tcpip.h>
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <commdlg.h>
 
 #include <imgui.h>
 #include <rui_plugin.h>
+#include <rui_util.h>
 
-// Allows mavlink_get_message_info()/message names from generated mavlink_get_info.h.
 #ifndef MAVLINK_USE_MESSAGE_INFO
 #define MAVLINK_USE_MESSAGE_INFO
 #endif
@@ -33,117 +27,23 @@
 
 #include <algorithm>
 #include <cctype>
-#include <chrono>
 #include <cmath>
-#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
-#include <filesystem>
+#include <limits>
 #include <map>
-#include <memory>
 #include <set>
 #include <string>
 #include <vector>
 
 namespace {
 
-constexpr size_t kRecentMessageLimit = 64;
-constexpr double kPi = 3.14159265358979323846;
-
-struct RecentMessage
-{
-    double      time = 0.0;
-    uint32_t    msgid = 0;
-    uint8_t     sysid = 0;
-    uint8_t     compid = 0;
-    uint16_t    len = 0;
-    char        name[48]{};
-};
-
-struct Telemetry
-{
-    bool     hasHeartbeat = false;
-    uint8_t  sysid = 0;
-    uint8_t  compid = 0;
-    uint8_t  hbType = 0;
-    uint8_t  hbAutopilot = 0;
-    uint8_t  hbBaseMode = 0;
-    uint32_t hbCustomMode = 0;
-    uint8_t  hbSystemStatus = 0;
-    uint8_t  hbMavlinkVersion = 0;
-
-    bool     hasAttitude = false;
-    float    roll = 0.0f;
-    float    pitch = 0.0f;
-    float    yaw = 0.0f;
-    float    rollspeed = 0.0f;
-    float    pitchspeed = 0.0f;
-    float    yawspeed = 0.0f;
-    uint32_t attitudeTimeMs = 0;
-
-    bool     hasGlobalPos = false;
-    int32_t  lat = 0;
-    int32_t  lon = 0;
-    int32_t  alt = 0;
-    int32_t  relativeAlt = 0;
-    int16_t  vx = 0;
-    int16_t  vy = 0;
-    int16_t  vz = 0;
-    uint16_t hdg = 0;
-
-    bool     hasSysStatus = false;
-    uint16_t sysLoad = 0;
-    uint16_t sysVoltageMv = 0;
-    int16_t  sysCurrentCa = 0;
-    int8_t   sysBatteryRemaining = 0;
-    uint32_t sysOnboardPresent = 0;
-    uint32_t sysOnboardHealth = 0;
-    uint32_t sysOnboardEnabled = 0;
-
-    bool     hasBattery = false;
-    uint8_t  batteryId = 0;
-    uint8_t  batteryFunction = 0;
-    uint8_t  batteryType = 0;
-    int16_t  batteryTempCdeg = 0;
-    int16_t  batteryCurrentCa = 0;
-    int32_t  batteryCurrentConsumedMah = 0;
-    int32_t  batteryEnergyConsumedHj = 0;
-    int8_t   batteryRemaining = 0;
-    uint16_t batteryVoltages[10]{};
-
-    bool     hasGps = false;
-    uint8_t  gpsFixType = 0;
-    int32_t  gpsLat = 0;
-    int32_t  gpsLon = 0;
-    int32_t  gpsAlt = 0;
-    uint16_t gpsVel = 0;
-    uint16_t gpsCog = 0;
-    uint8_t  gpsSats = 0;
-
-    bool     hasVfrHud = false;
-    float    vfrAirspeed = 0.0f;
-    float    vfrGroundspeed = 0.0f;
-    float    vfrAlt = 0.0f;
-    float    vfrClimb = 0.0f;
-    int16_t  vfrHeading = 0;
-    uint16_t vfrThrottle = 0;
-
-    bool     hasLocalPos = false;
-    float    localX = 0.0f;
-    float    localY = 0.0f;
-    float    localZ = 0.0f;
-    float    localVx = 0.0f;
-    float    localVy = 0.0f;
-    float    localVz = 0.0f;
-
-    bool     hasStatustext = false;
-    uint8_t  statustextSeverity = 0;
-    char     statustext[52]{};
-};
-
+// ----------------------------------------------------------------------------
+// 全局状态与实例定义
+// ----------------------------------------------------------------------------
+// 维护 MAVLink 插件的链路句柄、配置参数、速率统计与报文缓存
 struct State
 {
     bool initialised = false;
@@ -166,9 +66,9 @@ struct State
     int  remotePort = 14550;
     std::string comPort;
     int  baudRate = 115200;
-    int  dataBits = 3;   // 0=5 1=6 2=7 3=8
-    int  stopBits = 0;   // 0=1 1=1.5 2=2
-    int  parity = 0;     // 0=None 1=Odd 2=Even 3=Mark 4=Space
+    int  dataBits = 3;
+    int  stopBits = 0;
+    int  parity = 0;
     int  sysid = 255;
     int  compid = 190;
     bool autoPeer = true;
@@ -193,11 +93,8 @@ struct State
 
     uint8_t  vehicleSysid = 0;
     uint8_t  vehicleCompid = 0;
-    uint64_t lastMessage = 0;
 
-    Telemetry telemetry;
     std::map<uint32_t, mavlink_message_t> latestMessages;
-    std::deque<RecentMessage> recent;
 };
 
 State g;
@@ -208,12 +105,7 @@ struct RuntimeInstance
 };
 RuntimeInstance* g_RuntimeInstance = nullptr;
 
-double NowSeconds()
-{
-    using Clock = std::chrono::steady_clock;
-    static const auto start = Clock::now();
-    return std::chrono::duration<double>(Clock::now() - start).count();
-}
+void Disconnect();
 
 void SetError(const std::string& message)
 {
@@ -227,6 +119,10 @@ void ClearError()
     g.lastError.clear();
 }
 
+// ----------------------------------------------------------------------------
+// 宿主配置与方言文件选择
+// ----------------------------------------------------------------------------
+// 弹出系统文件选择框选取 MAVLink 方言 XML 并返回 UTF-8 路径
 bool PickDialectXml(std::string& outPath)
 {
     wchar_t file[MAX_PATH] = {};
@@ -238,12 +134,13 @@ bool PickDialectXml(std::string& outPath)
     ofn.lpstrFilter = L"MAVLink dialect XML (*.xml)\0*.xml\0All files (*.*)\0*.*\0";
     ofn.lpstrFile = file;
     ofn.nMaxFile = MAX_PATH;
-    ofn.lpstrTitle = L"选择 MAVLink 方言 XML";
+    ofn.lpstrTitle = L"Select MAVLink Dialect XML";
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR |
         OFN_EXPLORER;
     if (!GetOpenFileNameW(&ofn))
         return false;
 
+    // 将 UTF-16 路径转为 UTF-8 并裁掉末尾空字符
     const int bytes = WideCharToMultiByte(CP_UTF8, 0, file, -1, nullptr, 0, nullptr, nullptr);
     if (bytes <= 0)
         return false;
@@ -254,6 +151,7 @@ bool PickDialectXml(std::string& outPath)
     return !outPath.empty();
 }
 
+// 将用户可编辑的自动对端、节点 ID 与心跳开关写回宿主配置
 void PersistSettings()
 {
     rui::ProtocolSettingSetBool("auto_peer", g.autoPeer);
@@ -262,15 +160,12 @@ void PersistSettings()
     rui::ProtocolSettingSetBool("send_heartbeat", g.sendHeartbeat);
 }
 
+// 从宿主配置加载链路、串口与 MAVLink 参数并回填缺失默认值
 void LoadSettingsFromHost()
 {
     std::string transport;
     if (rui::ProtocolSettingGetString("comm.link.transport", transport) && !transport.empty())
-    {
-        std::transform(transport.begin(), transport.end(), transport.begin(),
-            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        g.transport = transport;
-    }
+        g.transport = rui::ToLower(transport);
     else
     {
         g.transport = "udp";
@@ -314,6 +209,7 @@ void LoadSettingsFromHost()
         rui::ProtocolSettingSetBool("auto_peer", g.autoPeer);
     }
 
+    // 串口配置缺失时仅恢复内存默认值，不自动写回宿主配置
     g.comPort.clear();
     g.baudRate = 115200;
     g.dataBits = 3;
@@ -370,6 +266,10 @@ void LoadSettingsFromHost()
 
 }
 
+// ----------------------------------------------------------------------------
+// 网络与串口传输层
+// ----------------------------------------------------------------------------
+// 将主机名与端口解析为 IPv4 地址结构并区分 TCP 流与 UDP 数据报
 bool ResolveHost(const char* host, int port, sockaddr_in& out, bool stream = false)
 {
     if (!host || !*host || port <= 0 || port > 65535)
@@ -397,6 +297,7 @@ std::string EndpointText(const sockaddr_in& addr)
     return text;
 }
 
+// 通过 select 轮询等待非阻塞套接字连接完成并同步 WSA 错误码
 bool WaitSocketConnected(SOCKET s, int timeoutMs)
 {
     const ULONGLONG start = GetTickCount64();
@@ -413,6 +314,7 @@ bool WaitSocketConnected(SOCKET s, int timeoutMs)
         {
             int soError = 0;
             int soLength = sizeof(soError);
+            // 利用 SO_ERROR 校验异步连接最终状态并将错误同步到 WSASetLastError
             if (getsockopt(s, SOL_SOCKET, SO_ERROR,
                     reinterpret_cast<char*>(&soError), &soLength) == 0 && soError == 0)
                 return true;
@@ -426,6 +328,7 @@ bool WaitSocketConnected(SOCKET s, int timeoutMs)
     return false;
 }
 
+// 按当前传输模式发送原始字节并在链路故障时断开连接
 bool SendBytes(const void* data, size_t size)
 {
     if (!g.connected || !data || size == 0 || !g.peerValid)
@@ -440,8 +343,9 @@ bool SendBytes(const void* data, size_t size)
         if (sent == SOCKET_ERROR)
         {
             const int err = WSAGetLastError();
+            // UDP 忽略瞬时阻塞与对端重置错误，避免单次发包抖动触发报错
             if (err != WSAEWOULDBLOCK && err != WSAECONNRESET)
-                SetError("发送失败，Winsock 错误 " + std::to_string(err));
+                SetError("Send failed, Winsock error " + std::to_string(err));
             return false;
         }
         return sent == static_cast<int>(size);
@@ -459,6 +363,7 @@ bool SendBytes(const void* data, size_t size)
             if (sent == SOCKET_ERROR)
             {
                 const int err = WSAGetLastError();
+                // TCP 发送缓冲区满时通过 select 等待可写最多 100 毫秒
                 if (err == WSAEWOULDBLOCK)
                 {
                     fd_set wf;
@@ -470,13 +375,17 @@ bool SendBytes(const void* data, size_t size)
                     return false;
                 }
                 if (err == WSAECONNRESET || err == WSAECONNABORTED)
-                    SetError("TCP 连接已断开");
+                    SetError("TCP connection closed");
                 else
-                    SetError("发送失败，Winsock 错误 " + std::to_string(err));
+                    SetError("Send failed, Winsock error " + std::to_string(err));
+                Disconnect();
                 return false;
             }
             if (sent <= 0)
+            {
+                Disconnect();
                 return false;
+            }
             cursor += sent;
             left -= static_cast<size_t>(sent);
         }
@@ -494,7 +403,8 @@ bool SendBytes(const void* data, size_t size)
             DWORD written = 0;
             if (!WriteFile(g.serial, cursor, left, &written, nullptr) || written == 0)
             {
-                SetError("串口发送失败，Win32 错误 " + std::to_string(GetLastError()));
+                SetError("Serial write failed, Win32 error " + std::to_string(GetLastError()));
+                Disconnect();
                 return false;
             }
             cursor += written;
@@ -505,6 +415,7 @@ bool SendBytes(const void* data, size_t size)
     return false;
 }
 
+// 构造并发送地面站类型的 MAVLink HEARTBEAT 心跳包
 void SendHeartbeat()
 {
     if (!g.connected || !g.peerValid)
@@ -518,15 +429,17 @@ void SendHeartbeat()
     SendBytes(buffer, length);
 }
 
+// ----------------------------------------------------------------------------
+// 会话生命周期与连接管理
+// ----------------------------------------------------------------------------
+// 重置 MAVLink 通道解析状态、收发速率统计与远端节点缓存
 void ResetSessionData()
 {
+    mavlink_reset_channel_status(MAVLINK_COMM_0);
     g.parseStatus = {};
     g.vehicleSysid = 0;
     g.vehicleCompid = 0;
-    g.lastMessage = 0;
-    g.telemetry = {};
     g.latestMessages.clear();
-    g.recent.clear();
     g.packetsReceived = 0;
     g.bytesReceived = 0;
     g.messagesReceived = 0;
@@ -549,6 +462,7 @@ const char* TransportName()
     return "UDP";
 }
 
+// 关闭已打开的 Winsock 套接字或串口句柄并复位连接状态
 void CloseSocket(bool log)
 {
     if (g.socket != INVALID_SOCKET)
@@ -566,6 +480,7 @@ void CloseSocket(bool log)
         RUI_LOG_INFO("MAVLink: %s link closed", TransportName());
 }
 
+// 断开当前传输链路并清空已记录的对端地址信息
 void Disconnect()
 {
     CloseSocket(true);
@@ -573,6 +488,7 @@ void Disconnect()
     g.peerText.clear();
 }
 
+// 校验传输与节点参数、初始化 Winsock 环境并重置会话状态
 bool Connect()
 {
     ClearError();
@@ -580,20 +496,21 @@ bool Connect()
         return true;
     if (g.transport != "udp" && g.transport != "tcp" && g.transport != "serial")
     {
-        SetError("comm.link.transport 不受支持: " + g.transport);
+        SetError("Unsupported comm.link.transport: " + g.transport);
         return false;
     }
     if (g.sysid < 1 || g.sysid > 255 || g.compid < 0 || g.compid > 255)
     {
-        SetError("System ID 必须在 1..255，Component ID 必须在 0..255");
+        SetError("System ID must be 1..255 and Component ID must be 0..255");
         return false;
     }
+    // 按需初始化 Winsock 2.2 并缓存状态供后续重连复用
     if (!g.wsaStarted)
     {
         WSADATA wsa{};
         if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
         {
-            SetError("WSAStartup 失败");
+            SetError("WSAStartup failed");
             return false;
         }
         g.wsaStarted = true;
@@ -604,18 +521,17 @@ bool Connect()
     ResetSessionData();
     g.heartbeatAccum = 0.0;
 
-    // ---- UDP：comm.link.local_port 绑定，auto_peer / comm.link.host:remote_port 决定对端 ----
     if (g.transport == "udp")
     {
         if (g.localPort < 0 || g.localPort > 65535 || g.remotePort <= 0 || g.remotePort > 65535)
         {
-            SetError("UDP 本地/远端端口超出范围（0..65535）");
+            SetError("UDP local/remote port out of range (0..65535)");
             return false;
         }
         SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (s == INVALID_SOCKET)
         {
-            SetError("无法创建 UDP socket: " + std::to_string(WSAGetLastError()));
+            SetError("Failed to create UDP socket: " + std::to_string(WSAGetLastError()));
             return false;
         }
         sockaddr_in local{};
@@ -626,17 +542,18 @@ bool Connect()
         {
             const int err = WSAGetLastError();
             closesocket(s);
-            SetError("绑定本地 UDP 端口 " + std::to_string(g.localPort) +
-                " 失败，Winsock 错误 " + std::to_string(err));
+            SetError("Failed to bind local UDP port " + std::to_string(g.localPort) +
+                ", Winsock error " + std::to_string(err));
             return false;
         }
         u_long nonBlocking = 1;
         if (ioctlsocket(s, FIONBIO, &nonBlocking) == SOCKET_ERROR)
         {
             closesocket(s);
-            SetError("设置 UDP 非阻塞模式失败");
+            SetError("Failed to set UDP socket non-blocking");
             return false;
         }
+        // 本地端口为 0 时通过 getsockname 获取系统实际分配端口
         sockaddr_in actual{};
         int actualSize = sizeof(actual);
         g.boundPort = getsockname(s, reinterpret_cast<sockaddr*>(&actual), &actualSize) == 0
@@ -648,11 +565,12 @@ bool Connect()
             if (!ResolveHost(g.remoteHost, g.remotePort, g.peer))
             {
                 Disconnect();
-                SetError("无法解析远端主机或端口");
+                SetError("Failed to resolve remote host or port");
                 return false;
             }
             g.peerValid = true;
             g.peerText = EndpointText(g.peer);
+            // 将心跳累加器预置为 1 秒以便连接建立后首帧立即发送心跳
             g.heartbeatAccum = 1.0;
         }
         RUI_LOG_INFO("MAVLink: UDP bound on port %d, mode=%s, sysid=%d, compid=%d",
@@ -660,24 +578,23 @@ bool Connect()
         return true;
     }
 
-    // ---- TCP：按 comm.link.host:remote_port 主动连接（客户端）；local_port 可选 ----
     if (g.transport == "tcp")
     {
         if (g.localPort < 0 || g.localPort > 65535 || g.remotePort <= 0 || g.remotePort > 65535)
         {
-            SetError("TCP 本地/远端端口超出范围（0..65535）");
+            SetError("TCP local/remote port out of range (0..65535)");
             return false;
         }
         sockaddr_in destination{};
         if (!ResolveHost(g.remoteHost, g.remotePort, destination, true))
         {
-            SetError("无法解析 TCP 远端主机或端口: " + std::string(g.remoteHost));
+            SetError("Failed to resolve TCP remote host or port: " + std::string(g.remoteHost));
             return false;
         }
         SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (s == INVALID_SOCKET)
         {
-            SetError("无法创建 TCP socket: " + std::to_string(WSAGetLastError()));
+            SetError("Failed to create TCP socket: " + std::to_string(WSAGetLastError()));
             return false;
         }
         u_long nonBlocking = 1;
@@ -692,18 +609,19 @@ bool Connect()
             {
                 const int err = WSAGetLastError();
                 closesocket(s);
-                SetError("TCP 绑定本地端口 " + std::to_string(g.localPort) +
-                    " 失败，Winsock 错误 " + std::to_string(err));
+                SetError("Failed to bind local TCP port " + std::to_string(g.localPort) +
+                    ", Winsock error " + std::to_string(err));
                 return false;
             }
         }
+        // 非阻塞套接字 connect 返回 WSAEWOULDBLOCK 时等待 3 秒完成握手
         if (connect(s, reinterpret_cast<sockaddr*>(&destination), sizeof(destination)) == SOCKET_ERROR)
         {
             const int err = WSAGetLastError();
             if (err != WSAEWOULDBLOCK && err != WSAEINPROGRESS)
             {
                 closesocket(s);
-                SetError("TCP 连接失败: " + std::string(g.remoteHost) + ":" +
+                SetError("TCP connect failed: " + std::string(g.remoteHost) + ":" +
                     std::to_string(g.remotePort) + " (WSA " + std::to_string(err) + ")");
                 return false;
             }
@@ -711,11 +629,12 @@ bool Connect()
             {
                 const int timeoutError = WSAGetLastError();
                 closesocket(s);
-                SetError("TCP 连接失败: " + std::string(g.remoteHost) + ":" +
+                SetError("TCP connect failed: " + std::string(g.remoteHost) + ":" +
                     std::to_string(g.remotePort) + " (WSA " + std::to_string(timeoutError) + ")");
                 return false;
             }
         }
+        // 启用 TCP_NODELAY 禁用 Nagle 算法以降低 MAVLink 控制指令延迟
         BOOL noDelay = TRUE;
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY,
             reinterpret_cast<const char*>(&noDelay), sizeof(noDelay));
@@ -730,20 +649,22 @@ bool Connect()
         return true;
     }
 
-    // ---- Serial：comm.serial.com_port / baud_rate / data_bits / stop_bits / parity ----
     if (g.comPort.empty())
     {
-        SetError("串口未配置: comm.serial.com_port 为空");
+        SetError("Serial port not configured: comm.serial.com_port is empty");
         return false;
     }
     std::string path = g.comPort;
+    // 为串口名补齐 Win32 设备前缀并转 UTF-16 以支持 COM10 及以上端口
     if (path.rfind("\\\\.\\", 0) != 0)
         path = "\\\\.\\" + path;
-    HANDLE serial = CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-        OPEN_EXISTING, 0, nullptr);
+    const std::wstring widePath = rui::Utf8ToWide(path);
+    HANDLE serial = widePath.empty() ? INVALID_HANDLE_VALUE
+        : CreateFileW(widePath.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+            OPEN_EXISTING, 0, nullptr);
     if (serial == INVALID_HANDLE_VALUE)
     {
-        SetError("串口打开失败: " + g.comPort + " (Win32 " +
+        SetError("Failed to open serial port: " + g.comPort + " (Win32 " +
             std::to_string(GetLastError()) + ")");
         return false;
     }
@@ -753,7 +674,7 @@ bool Connect()
     {
         const DWORD err = GetLastError();
         CloseHandle(serial);
-        SetError("读取串口参数失败: " + g.comPort + " (Win32 " + std::to_string(err) + ")");
+        SetError("Failed to read serial settings: " + g.comPort + " (Win32 " + std::to_string(err) + ")");
         return false;
     }
     static const int kDataBits[] = { 5, 6, 7, 8 };
@@ -774,11 +695,11 @@ bool Connect()
     {
         const DWORD err = GetLastError();
         CloseHandle(serial);
-        SetError("设置串口参数失败: " + g.comPort + " (Win32 " + std::to_string(err) + ")");
+        SetError("Failed to apply serial settings: " + g.comPort + " (Win32 " + std::to_string(err) + ")");
         return false;
     }
+    // 设置 ReadIntervalTimeout 为 MAXDWORD 使串口读取立即返回不阻塞
     COMMTIMEOUTS timeouts{};
-    // MAXDWORD + 0/0: ReadFile 立即返回当前已收到的字节，不阻塞 UI tick。
     timeouts.ReadIntervalTimeout = MAXDWORD;
     timeouts.ReadTotalTimeoutMultiplier = 0;
     timeouts.ReadTotalTimeoutConstant = 0;
@@ -796,35 +717,14 @@ bool Connect()
     return true;
 }
 
-void PushRecent(const mavlink_message_t& msg)
-{
-    RecentMessage entry;
-    entry.time = g.uptime;
-    entry.msgid = msg.msgid;
-    entry.sysid = msg.sysid;
-    entry.compid = msg.compid;
-    entry.len = msg.len;
-    const mavlink_message_info_t* info = mavlink_get_message_info(&msg);
-    std::snprintf(entry.name, sizeof(entry.name), "%s", info ? info->name : "UNKNOWN");
-    g.recent.push_front(entry);
-    while (g.recent.size() > kRecentMessageLimit)
-        g.recent.pop_back();
-}
-
+// ----------------------------------------------------------------------------
+// MAVLink 消息处理与链路轮询
+// ----------------------------------------------------------------------------
+// 解析心跳包并记录非地面站载具的 sysid 与 compid
 void HandleHeartbeat(const mavlink_message_t& msg)
 {
     mavlink_heartbeat_t hb{};
     mavlink_msg_heartbeat_decode(&msg, &hb);
-    Telemetry& t = g.telemetry;
-    t.hasHeartbeat = true;
-    t.hbType = hb.type;
-    t.hbAutopilot = hb.autopilot;
-    t.hbBaseMode = hb.base_mode;
-    t.hbCustomMode = hb.custom_mode;
-    t.hbSystemStatus = hb.system_status;
-    t.hbMavlinkVersion = hb.mavlink_version;
-    t.sysid = msg.sysid;
-    t.compid = msg.compid;
     if (hb.type != MAV_TYPE_GCS)
     {
         g.vehicleSysid = msg.sysid;
@@ -832,139 +732,16 @@ void HandleHeartbeat(const mavlink_message_t& msg)
     }
 }
 
-void HandleAttitude(const mavlink_message_t& msg)
-{
-    mavlink_attitude_t a{};
-    mavlink_msg_attitude_decode(&msg, &a);
-    Telemetry& t = g.telemetry;
-    t.hasAttitude = true;
-    t.attitudeTimeMs = a.time_boot_ms;
-    t.roll = a.roll;
-    t.pitch = a.pitch;
-    t.yaw = a.yaw;
-    t.rollspeed = a.rollspeed;
-    t.pitchspeed = a.pitchspeed;
-    t.yawspeed = a.yawspeed;
-    const double radToDeg = 180.0 / kPi;
-}
-
-void HandleGlobalPosition(const mavlink_message_t& msg)
-{
-    mavlink_global_position_int_t p{};
-    mavlink_msg_global_position_int_decode(&msg, &p);
-    Telemetry& t = g.telemetry;
-    t.hasGlobalPos = true;
-    t.lat = p.lat;
-    t.lon = p.lon;
-    t.alt = p.alt;
-    t.relativeAlt = p.relative_alt;
-    t.vx = p.vx;
-    t.vy = p.vy;
-    t.vz = p.vz;
-    t.hdg = p.hdg;
-}
-
-void HandleSysStatus(const mavlink_message_t& msg)
-{
-    mavlink_sys_status_t s{};
-    mavlink_msg_sys_status_decode(&msg, &s);
-    Telemetry& t = g.telemetry;
-    t.hasSysStatus = true;
-    t.sysLoad = s.load;
-    t.sysVoltageMv = s.voltage_battery;
-    t.sysCurrentCa = s.current_battery;
-    t.sysBatteryRemaining = s.battery_remaining;
-    t.sysOnboardPresent = s.onboard_control_sensors_present;
-    t.sysOnboardHealth = s.onboard_control_sensors_health;
-    t.sysOnboardEnabled = s.onboard_control_sensors_enabled;
-}
-
-void HandleBatteryStatus(const mavlink_message_t& msg)
-{
-    mavlink_battery_status_t b{};
-    mavlink_msg_battery_status_decode(&msg, &b);
-    Telemetry& t = g.telemetry;
-    t.hasBattery = true;
-    t.batteryId = b.id;
-    t.batteryFunction = b.battery_function;
-    t.batteryType = b.type;
-    t.batteryTempCdeg = b.temperature;
-    t.batteryCurrentCa = b.current_battery;
-    t.batteryCurrentConsumedMah = b.current_consumed;
-    t.batteryEnergyConsumedHj = b.energy_consumed;
-    t.batteryRemaining = b.battery_remaining;
-    std::memcpy(t.batteryVoltages, b.voltages, sizeof(t.batteryVoltages));
-}
-
-void HandleGpsRawInt(const mavlink_message_t& msg)
-{
-    mavlink_gps_raw_int_t gps{};
-    mavlink_msg_gps_raw_int_decode(&msg, &gps);
-    Telemetry& t = g.telemetry;
-    t.hasGps = true;
-    t.gpsFixType = gps.fix_type;
-    t.gpsLat = gps.lat;
-    t.gpsLon = gps.lon;
-    t.gpsAlt = gps.alt;
-    t.gpsVel = gps.vel;
-    t.gpsCog = gps.cog;
-    t.gpsSats = gps.satellites_visible;
-}
-
-void HandleVfrHud(const mavlink_message_t& msg)
-{
-    mavlink_vfr_hud_t v{};
-    mavlink_msg_vfr_hud_decode(&msg, &v);
-    Telemetry& t = g.telemetry;
-    t.hasVfrHud = true;
-    t.vfrAirspeed = v.airspeed;
-    t.vfrGroundspeed = v.groundspeed;
-    t.vfrAlt = v.alt;
-    t.vfrClimb = v.climb;
-    t.vfrHeading = v.heading;
-    t.vfrThrottle = v.throttle;
-}
-
-void HandleLocalPosition(const mavlink_message_t& msg)
-{
-    mavlink_local_position_ned_t p{};
-    mavlink_msg_local_position_ned_decode(&msg, &p);
-    Telemetry& t = g.telemetry;
-    t.hasLocalPos = true;
-    t.localX = p.x;
-    t.localY = p.y;
-    t.localZ = p.z;
-    t.localVx = p.vx;
-    t.localVy = p.vy;
-    t.localVz = p.vz;
-}
-
-void HandleStatustext(const mavlink_message_t& msg)
-{
-    mavlink_statustext_t s{};
-    mavlink_msg_statustext_decode(&msg, &s);
-    Telemetry& t = g.telemetry;
-    t.hasStatustext = true;
-    t.statustextSeverity = s.severity;
-    size_t n = 0;
-    while (n < sizeof(s.text) && s.text[n] != '\0')
-        ++n;
-    std::memcpy(t.statustext, s.text, n);
-    t.statustext[n] = '\0';
-}
-
+// 过滤本端回环消息、更新接收统计并分发心跳处理
 void HandleMessage(const mavlink_message_t& msg)
 {
-    // Ignore our own GCS heartbeat if the link is looped back.
     if (msg.sysid == static_cast<uint8_t>(g.sysid) &&
         msg.compid == static_cast<uint8_t>(g.compid))
         return;
 
     ++g.messagesReceived;
     ++g.messagesWindow;
-    g.lastMessage = msg.msgid;
     g.latestMessages[msg.msgid] = msg;
-    PushRecent(msg);
     if (!g.firstMessageLogged)
     {
         g.firstMessageLogged = true;
@@ -974,21 +751,11 @@ void HandleMessage(const mavlink_message_t& msg)
             static_cast<unsigned>(msg.sysid), static_cast<unsigned>(msg.compid));
     }
 
-    switch (msg.msgid)
-    {
-        case MAVLINK_MSG_ID_HEARTBEAT:         HandleHeartbeat(msg); break;
-        case MAVLINK_MSG_ID_ATTITUDE:          HandleAttitude(msg); break;
-        case MAVLINK_MSG_ID_GLOBAL_POSITION_INT: HandleGlobalPosition(msg); break;
-        case MAVLINK_MSG_ID_SYS_STATUS:        HandleSysStatus(msg); break;
-        case MAVLINK_MSG_ID_BATTERY_STATUS:    HandleBatteryStatus(msg); break;
-        case MAVLINK_MSG_ID_GPS_RAW_INT:       HandleGpsRawInt(msg); break;
-        case MAVLINK_MSG_ID_VFR_HUD:           HandleVfrHud(msg); break;
-        case MAVLINK_MSG_ID_LOCAL_POSITION_NED: HandleLocalPosition(msg); break;
-        case MAVLINK_MSG_ID_STATUSTEXT:        HandleStatustext(msg); break;
-        default: break;
-    }
+    if (msg.msgid == MAVLINK_MSG_ID_HEARTBEAT)
+        HandleHeartbeat(msg);
 }
 
+// 统计接收字节与包数并逐字节送入 MAVLink 解析状态机
 void ConsumeReceived(const uint8_t* data, size_t size)
 {
     if (!data || size == 0)
@@ -1011,6 +778,7 @@ void ConsumeReceived(const uint8_t* data, size_t size)
     }
 }
 
+// 从当前激活的 UDP、TCP 或串口链路非阻塞排空接收缓冲区
 void PollTransport()
 {
     if (!g.connected)
@@ -1018,6 +786,7 @@ void PollTransport()
 
     if (g.transport == "udp" && g.socket != INVALID_SOCKET)
     {
+        // 单次轮询最多连续读取 64 次，防止突发流量阻塞主循环
         for (int i = 0; i < 64; ++i)
         {
             sockaddr_in from{};
@@ -1028,11 +797,9 @@ void PollTransport()
             if (n == SOCKET_ERROR)
             {
                 const int err = WSAGetLastError();
-                // WSAECONNRESET is normal for UDP on Windows after a previous
-                // destination sent an ICMP port-unreachable (for example, after
-                // a simulator exits). It is not a link failure.
+                // UDP 下忽略 WSAECONNRESET 与超长截断等非致命套接字错误
                 if (err != WSAEWOULDBLOCK && err != WSAECONNRESET && err != WSAEMSGSIZE)
-                    SetError("接收失败，Winsock 错误 " + std::to_string(err));
+                    SetError("Receive failed, Winsock error " + std::to_string(err));
                 break;
             }
             if (n <= 0)
@@ -1059,18 +826,17 @@ void PollTransport()
                 const int err = WSAGetLastError();
                 if (err == WSAEWOULDBLOCK)
                     break;
+                // TCP 对端断开或出现读写错误时立即断开连接并记录原因
                 if (err == WSAECONNRESET || err == WSAECONNABORTED)
-                {
-                    SetError("TCP 对端已关闭连接");
-                    Disconnect();
-                }
+                    SetError("TCP peer closed connection");
                 else
-                    SetError("接收失败，Winsock 错误 " + std::to_string(err));
+                    SetError("Receive failed, Winsock error " + std::to_string(err));
+                Disconnect();
                 break;
             }
             if (n == 0)
             {
-                SetError("TCP 对端已关闭连接");
+                SetError("TCP peer closed connection");
                 Disconnect();
                 break;
             }
@@ -1088,7 +854,7 @@ void PollTransport()
             if (!ReadFile(g.serial, buffer, sizeof(buffer), &got, nullptr))
             {
                 const DWORD err = GetLastError();
-                SetError("串口接收失败: " + g.comPort + " (Win32 " + std::to_string(err) + ")");
+                SetError("Serial read failed: " + g.comPort + " (Win32 " + std::to_string(err) + ")");
                 Disconnect();
                 break;
             }
@@ -1099,10 +865,15 @@ void PollTransport()
     }
 }
 
+// ----------------------------------------------------------------------------
+// 主循环定时轮询与心跳调度
+// ----------------------------------------------------------------------------
+// 更新运行时长、轮询链路收包并按 1 Hz 周期发送心跳
 void Tick(void*, float dt)
 {
     if (!g.initialised)
         return;
+    // 将帧间隔 dt 钳制在 0 至 1 秒内以防长卡顿引发时间步长跳变
     if (dt < 0.0f)
         dt = 0.0f;
     if (dt > 1.0f)
@@ -1112,6 +883,7 @@ void Tick(void*, float dt)
     PollTransport();
 
     g.rateWindowTime += dt;
+    // 每满 0.5 秒结算一次包速率与消息速率并清零窗口计数
     if (g.rateWindowTime >= 0.5)
     {
         g.packetsPerSecond = static_cast<double>(g.packetsWindow) / g.rateWindowTime;
@@ -1125,6 +897,7 @@ void Tick(void*, float dt)
         return;
 
     g.heartbeatAccum += dt;
+    // 使用 fmod 保留小数余量以维持稳定的 1 Hz 心跳发送节拍
     if (g.heartbeatAccum >= 1.0)
     {
         g.heartbeatAccum = std::fmod(g.heartbeatAccum, 1.0);
@@ -1133,171 +906,21 @@ void Tick(void*, float dt)
     }
 }
 
-void Row(const char* label, const char* value)
-{
-    ImGui::TextUnformatted(label);
-    ImGui::SameLine(180.0f);
-    ImGui::TextUnformatted(value);
-}
-
-void RowF(const char* label, const char* format, ...)
-{
-    char buffer[160];
-    va_list args;
-    va_start(args, format);
-    std::vsnprintf(buffer, sizeof(buffer), format, args);
-    va_end(args);
-    Row(label, buffer);
-}
-
-void DrawTelemetry()
-{
-    Telemetry& t = g.telemetry;
-
-    if (ImGui::CollapsingHeader("心跳 HEARTBEAT"))
-    {
-        if (!t.hasHeartbeat)
-            ImGui::TextDisabled("尚未收到");
-        else
-        {
-            ImGui::Indent(8.0f);
-            RowF("类型 / 自驾仪", "type=%u autopilot=%u", t.hbType, t.hbAutopilot);
-            RowF("状态", "base_mode=0x%02X system_status=%u", t.hbBaseMode, t.hbSystemStatus);
-            RowF("自定义模式", "custom_mode=%u", t.hbCustomMode);
-            RowF("MAVLink 版本", "%u", t.hbMavlinkVersion);
-            ImGui::Unindent(8.0f);
-        }
-    }
-
-    if (ImGui::CollapsingHeader("姿态 ATTITUDE"))
-    {
-        if (!t.hasAttitude)
-            ImGui::TextDisabled("尚未收到");
-        else
-        {
-            ImGui::Indent(8.0f);
-            RowF("横滚 Roll", "%.2f deg   (%.3f rad/s)", t.roll * 180.0 / kPi, t.rollspeed);
-            RowF("俯仰 Pitch", "%.2f deg   (%.3f rad/s)", t.pitch * 180.0 / kPi, t.pitchspeed);
-            RowF("偏航 Yaw", "%.2f deg   (%.3f rad/s)", t.yaw * 180.0 / kPi, t.yawspeed);
-            ImGui::Unindent(8.0f);
-        }
-    }
-
-    if (ImGui::CollapsingHeader("全局位置 GLOBAL_POSITION_INT"))
-    {
-        if (!t.hasGlobalPos)
-            ImGui::TextDisabled("尚未收到");
-        else
-        {
-            ImGui::Indent(8.0f);
-            RowF("纬度 / 经度", "%.7f, %.7f deg", t.lat / 1.0e7, t.lon / 1.0e7);
-            RowF("高度", "%.1f m  (相对 %.1f m)", t.alt / 1000.0, t.relativeAlt / 1000.0);
-            RowF("速度 NED", "%.2f, %.2f, %.2f m/s",
-                t.vx / 100.0, t.vy / 100.0, t.vz / 100.0);
-            RowF("航向", "%.1f deg", t.hdg / 100.0);
-            ImGui::Unindent(8.0f);
-        }
-    }
-
-    if (ImGui::CollapsingHeader("系统状态 SYS_STATUS"))
-    {
-        if (!t.hasSysStatus)
-            ImGui::TextDisabled("尚未收到");
-        else
-        {
-            ImGui::Indent(8.0f);
-            RowF("负载 / 电池", "%.1f %%  /  %d %%", t.sysLoad / 10.0, t.sysBatteryRemaining);
-            RowF("电压 / 电流", "%.2f V  /  %.2f A",
-                t.sysVoltageMv / 1000.0, t.sysCurrentCa / 100.0);
-            RowF("传感器状态", "present=0x%08X health=0x%08X enabled=0x%08X",
-                t.sysOnboardPresent, t.sysOnboardHealth, t.sysOnboardEnabled);
-            ImGui::Unindent(8.0f);
-        }
-    }
-
-    if (ImGui::CollapsingHeader("电池 BATTERY_STATUS"))
-    {
-        if (!t.hasBattery)
-            ImGui::TextDisabled("尚未收到");
-        else
-        {
-            ImGui::Indent(8.0f);
-            RowF("ID / 剩余", "id=%u  %d %%", t.batteryId, t.batteryRemaining);
-            RowF("温度 / 电流", "%.2f C  /  %.2f A",
-                t.batteryTempCdeg / 100.0, t.batteryCurrentCa / 100.0);
-            RowF("消耗", "%d mAh  /  %d (0.01 kJ)",
-                t.batteryCurrentConsumedMah, t.batteryEnergyConsumedHj);
-            ImGui::Unindent(8.0f);
-        }
-    }
-
-    if (ImGui::CollapsingHeader("GPS GPS_RAW_INT"))
-    {
-        if (!t.hasGps)
-            ImGui::TextDisabled("尚未收到");
-        else
-        {
-            ImGui::Indent(8.0f);
-            RowF("定位 / 卫星", "fix=%u  sats=%u", t.gpsFixType, t.gpsSats);
-            RowF("纬度 / 经度", "%.7f, %.7f deg", t.gpsLat / 1.0e7, t.gpsLon / 1.0e7);
-            RowF("高度 / 速度 / 航向", "%.1f m  /  %.2f m/s  /  %.1f deg",
-                t.gpsAlt / 1000.0, t.gpsVel / 100.0, t.gpsCog / 100.0);
-            ImGui::Unindent(8.0f);
-        }
-    }
-
-    if (ImGui::CollapsingHeader("飞控 VFR_HUD"))
-    {
-        if (!t.hasVfrHud)
-            ImGui::TextDisabled("尚未收到");
-        else
-        {
-            ImGui::Indent(8.0f);
-            RowF("空速 / 地速", "%.2f m/s  /  %.2f m/s", t.vfrAirspeed, t.vfrGroundspeed);
-            RowF("高度 / 爬升", "%.1f m  /  %.2f m/s", t.vfrAlt, t.vfrClimb);
-            RowF("航向 / 油门", "%.1f deg  /  %.1f %%", t.vfrHeading, t.vfrThrottle);
-            ImGui::Unindent(8.0f);
-        }
-    }
-
-    if (ImGui::CollapsingHeader("本地位置 LOCAL_POSITION_NED"))
-    {
-        if (!t.hasLocalPos)
-            ImGui::TextDisabled("尚未收到");
-        else
-        {
-            ImGui::Indent(8.0f);
-            RowF("位置 NED", "%.2f, %.2f, %.2f m", t.localX, t.localY, t.localZ);
-            RowF("速度 NED", "%.2f, %.2f, %.2f m/s", t.localVx, t.localVy, t.localVz);
-            ImGui::Unindent(8.0f);
-        }
-    }
-
-    if (ImGui::CollapsingHeader("状态文本 STATUSTEXT"))
-    {
-        if (!t.hasStatustext)
-            ImGui::TextDisabled("尚未收到");
-        else
-        {
-            ImGui::Indent(8.0f);
-            RowF("严重级别", "%u", t.statustextSeverity);
-            ImGui::TextWrapped("%s", t.statustext);
-            ImGui::Unindent(8.0f);
-        }
-    }
-}
-
+// ----------------------------------------------------------------------------
+// ImGui 状态与配置界面绘制
+// ----------------------------------------------------------------------------
+// 绘制 MAVLink 方言选择、连接状态、节点参数及流量统计面板
 void DrawConnection()
 {
-    ImGui::Text("MAVLink 2 · 方言 %s · 传输 %s（由 comm.link.transport 决定）",
-        g.customXmlPath.empty() ? "common（内置）" : "自定义 XML", TransportName());
+    ImGui::Text("MAVLink 2 · Dialect %s · Transport %s (configured via comm.link.transport)",
+        g.customXmlPath.empty() ? "common (built-in)" : "Custom XML", TransportName());
     ImGui::Separator();
 
     if (g.customXmlPath.empty())
-        ImGui::TextDisabled("当前方言: 内置 common");
+        ImGui::TextDisabled("Current dialect: built-in common");
     else
-        ImGui::TextWrapped("方言 XML: %s", g.customXmlPath.c_str());
-    if (ImGui::Button("加载方言 XML..."))
+        ImGui::TextWrapped("Dialect XML: %s", g.customXmlPath.c_str());
+    if (ImGui::Button("Load Dialect XML..."))
     {
         std::string path;
         if (PickDialectXml(path))
@@ -1308,46 +931,47 @@ void DrawConnection()
     }
     ImGui::SameLine();
     ImGui::BeginDisabled(g.customXmlPath.empty());
-    if (ImGui::Button("清除方言 XML"))
+    if (ImGui::Button("Clear Dialect XML"))
     {
         g.customXmlPath.clear();
         rui::ProtocolSettingSetString("custom_xml", "");
     }
     ImGui::EndDisabled();
     if (!g.customXmlPath.empty())
-        ImGui::TextDisabled("当前运行时仍以 common 方言编解码；自定义方言的运行时解析待接入。");
+        ImGui::TextDisabled("Runtime currently encodes/decodes using built-in common; custom XML runtime parsing is pending.");
 
     if (g.connected)
     {
         if (g.transport == "udp")
             ImGui::TextColored(ImVec4(0.35f, 0.85f, 0.45f, 1.0f),
-                "已连接  UDP 本地端口 %d", g.boundPort);
+                "Connected  UDP local port %d", g.boundPort);
         else
             ImGui::TextColored(ImVec4(0.35f, 0.85f, 0.45f, 1.0f),
-                "已连接  %s  %s", TransportName(), g.peerText.c_str());
+                "Connected  %s  %s", TransportName(), g.peerText.c_str());
     }
     else
-        ImGui::TextColored(ImVec4(0.75f, 0.55f, 0.35f, 1.0f), "未连接");
+        ImGui::TextColored(ImVec4(0.75f, 0.55f, 0.35f, 1.0f), "Disconnected");
 
     if (g.peerValid)
-        ImGui::Text("对端: %s", g.peerText.c_str());
+        ImGui::Text("Peer: %s", g.peerText.c_str());
     else if (g.connected)
-        ImGui::TextDisabled("对端: 等待数据包%s", g.autoPeer ? "（自动学习）" : "");
+        ImGui::TextDisabled("Peer: waiting for packets%s", g.autoPeer ? " (auto-learn)" : "");
     if (!g.lastError.empty())
         ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f), "%s", g.lastError.c_str());
 
     bool settingsChanged = false;
+    // 链路已连接时禁用传输模式与本端 ID 编辑以保证会话一致性
     ImGui::BeginDisabled(g.connected);
     if (g.transport == "udp")
     {
-        if (ImGui::Checkbox("自动学习发送方", &g.autoPeer))
+        if (ImGui::Checkbox("Auto-learn sender", &g.autoPeer))
             settingsChanged = true;
         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("勾选后绑定本地端口并等待设备发包，收到后自动回复发送方。\n需要主动发起心跳时可取消勾选并填写远端地址。");
+            ImGui::SetTooltip("Bind the local port and wait for incoming packets, then reply automatically.\nUncheck to initiate heartbeat to the configured remote host.");
     }
     else
     {
-        ImGui::TextDisabled("自动学习发送方仅适用于 UDP；%s 使用 comm 配置的端点/串口参数。",
+        ImGui::TextDisabled("Auto-learn sender applies to UDP only; %s uses the comm endpoint/serial settings.",
             TransportName());
     }
     if (ImGui::InputInt("System ID", &g.sysid))
@@ -1363,78 +987,42 @@ void DrawConnection()
     ImGui::EndDisabled();
     if (settingsChanged)
         PersistSettings();
-    if (ImGui::Checkbox("周期性发送 GCS 心跳 (1 Hz)", &g.sendHeartbeat))
+    if (ImGui::Checkbox("Send GCS heartbeat periodically (1 Hz)", &g.sendHeartbeat))
         PersistSettings();
 
-    ImGui::TextDisabled("连接与断开由运行状态面板 / 工具栏控制；此处只显示状态和协议设置。");
+    ImGui::TextDisabled("Connect/disconnect is controlled from Robot Status / toolbar; this view shows status and protocol settings.");
     ImGui::Separator();
 
-    ImGui::Text("收包 %llu · 字节 %llu · 消息 %llu",
+    ImGui::Text("Packets %llu · Bytes %llu · Messages %llu",
         static_cast<unsigned long long>(g.packetsReceived),
         static_cast<unsigned long long>(g.bytesReceived),
         static_cast<unsigned long long>(g.messagesReceived));
-    ImGui::Text("速率 %.1f 包/s · %.1f 消息/s", g.packetsPerSecond, g.messagesPerSecond);
+    ImGui::Text("Rate %.1f pkt/s · %.1f msg/s", g.packetsPerSecond, g.messagesPerSecond);
     if (g.lastPacketUptime >= 0.0)
-        ImGui::Text("最后收包: %.1f 秒前", g.uptime - g.lastPacketUptime);
+        ImGui::Text("Last packet: %.1f s ago", g.uptime - g.lastPacketUptime);
     else
-        ImGui::TextDisabled("最后收包: 无");
+        ImGui::TextDisabled("Last packet: none");
     if (g.vehicleSysid != 0)
-        ImGui::Text("车辆 System/Component: %u/%u", g.vehicleSysid, g.vehicleCompid);
+        ImGui::Text("Vehicle System/Component: %u/%u", g.vehicleSysid, g.vehicleCompid);
 }
 
-void DrawRecentMessages()
-{
-    if (ImGui::CollapsingHeader("最近消息"))
-    {
-        if (g.recent.empty())
-        {
-            ImGui::TextDisabled("暂无");
-            return;
-        }
-        const ImGuiTableFlags flags = ImGuiTableFlags_BordersInnerV |
-            ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp;
-        if (ImGui::BeginTable("##recent_messages", 5, flags))
-        {
-            ImGui::TableSetupColumn("时间", ImGuiTableColumnFlags_WidthFixed, 70.0f);
-            ImGui::TableSetupColumn("消息", ImGuiTableColumnFlags_WidthStretch);
-            ImGui::TableSetupColumn("Sys", ImGuiTableColumnFlags_WidthFixed, 40.0f);
-            ImGui::TableSetupColumn("Comp", ImGuiTableColumnFlags_WidthFixed, 45.0f);
-            ImGui::TableSetupColumn("长度", ImGuiTableColumnFlags_WidthFixed, 45.0f);
-            ImGui::TableHeadersRow();
-            for (const auto& m : g.recent)
-            {
-                ImGui::TableNextRow();
-                ImGui::TableNextColumn();
-                ImGui::Text("%.2f", m.time);
-                ImGui::TableNextColumn();
-                ImGui::TextUnformatted(m.name);
-                ImGui::TableNextColumn();
-                ImGui::Text("%u", m.sysid);
-                ImGui::TableNextColumn();
-                ImGui::Text("%u", m.compid);
-                ImGui::TableNextColumn();
-                ImGui::Text("%u", m.len);
-            }
-            ImGui::EndTable();
-        }
-    }
-}
-
+// 校验插件初始化状态后绘制 MAVLink 主监控与配置页
 void DrawMavlinkPage()
 {
     if (!g.initialised)
     {
-        ImGui::TextDisabled("MAVLink 插件未初始化");
+        ImGui::TextDisabled("MAVLink plugin not initialized");
         return;
     }
     DrawConnection();
 }
 
+// 同步当前协议路径与修订号并在未连接时重载宿主配置后绘制界面
 void DrawProviderEditor(void*, const char* path, uint64_t revision)
 {
     if (!g.initialised)
     {
-        ImGui::TextDisabled("MAVLink 插件未初始化");
+        ImGui::TextDisabled("MAVLink plugin not initialized");
         return;
     }
     const std::string pathText = path ? path : "";
@@ -1442,15 +1030,16 @@ void DrawProviderEditor(void*, const char* path, uint64_t revision)
     {
         g.currentProtocolPath = pathText;
         g.currentProtocolRevision = revision;
-        // 编辑器只负责显示和插件设置；连接生命周期由 ProtocolRuntime 的
-        // runtime_start / runtime_stop 以及运行状态面板控制。未连接时刷新
-        // 配置显示；已连接时不能覆盖当前生效的 transport/端点状态。
         if (!g.connected)
             LoadSettingsFromHost();
     }
     DrawMavlinkPage();
 }
 
+// ----------------------------------------------------------------------------
+// 运行时实例生命周期
+// ----------------------------------------------------------------------------
+// 创建单例 RuntimeInstance 并在必要时断开旧连接后加载宿主配置
 void* RuntimeCreate(void*, const char* path)
 {
     if (!g.initialised || g_RuntimeInstance)
@@ -1458,12 +1047,11 @@ void* RuntimeCreate(void*, const char* path)
     if (g.connected)
         Disconnect();
     g_RuntimeInstance = new RuntimeInstance{ path ? path : "" };
-    // 宿主在 create 期间把对应 .protocol 设为活动文档，这里可以继续使用
-    // comm.link / mavlink 配置；默认值只写入宿主的临时 YAML 副本。
     LoadSettingsFromHost();
     return g_RuntimeInstance;
 }
 
+// 校验实例指针并在断开连接后销毁运行时对象
 void RuntimeDestroy(void*, void* instance)
 {
     if (!instance || instance != g_RuntimeInstance)
@@ -1474,6 +1062,7 @@ void RuntimeDestroy(void*, void* instance)
     g_RuntimeInstance = nullptr;
 }
 
+// 校验实例并启动 MAVLink 连接
 int RuntimeStart(void*, void* instance)
 {
     if (!instance || instance != g_RuntimeInstance)
@@ -1481,19 +1070,18 @@ int RuntimeStart(void*, void* instance)
     return Connect() ? 1 : 0;
 }
 
+// 在实例有效且已连接时断开 MAVLink 会话
 void RuntimeStop(void*, void* instance)
 {
     if (instance && instance == g_RuntimeInstance && g.connected)
         Disconnect();
 }
 
-// ---------------------------------------------------------------------------
-// v26：协议字典与消息/命令接口。
-// 字典完全由官方 MAVLink XML 生成（generated/mavlink_dictionary.inc）；
-// 插件不手写任何业务字段或动作，只按消息/命令的通用接口读写。
-// ---------------------------------------------------------------------------
 #include "generated/mavlink_dictionary.inc"
 
+// ----------------------------------------------------------------------------
+// 协议字典与消息读取接口
+// ----------------------------------------------------------------------------
 uint32_t RuntimeMessageCount(void*)
 {
     return kMavlinkDictionaryMessageCount;
@@ -1518,6 +1106,7 @@ const RuiProtocolCommandDesc* RuntimeCommandAt(void*, uint32_t index)
     return &kMavlinkDictionaryCommands[index];
 }
 
+// 按字段名在 MAVLink 消息描述中线性查找字段信息
 const mavlink_field_info_t* FindFieldInfo(const mavlink_message_info_t* info, const char* name)
 {
     if (!info || !name)
@@ -1528,6 +1117,7 @@ const mavlink_field_info_t* FindFieldInfo(const mavlink_message_info_t* info, co
     return nullptr;
 }
 
+// 按消息名查询元信息并返回最新缓存的 MAVLink 消息
 const mavlink_message_t* FindLatestMessage(const char* messageName,
     const mavlink_message_info_t** outInfo = nullptr)
 {
@@ -1542,6 +1132,7 @@ const mavlink_message_t* FindLatestMessage(const char* messageName,
     return it == g.latestMessages.end() ? nullptr : &it->second;
 }
 
+// 读取最新消息中的标量数值字段并统一转换为 double
 int RuntimeReadMessageField(void*, void* instance, const char* messageName,
     const char* fieldName, double* out)
 {
@@ -1571,6 +1162,7 @@ int RuntimeReadMessageField(void*, void* instance, const char* messageName,
     }
 }
 
+// 从最新消息的字符数组字段提取以 NUL 结尾的文本
 int RuntimeReadMessageText(void*, void* instance, const char* messageName,
     const char* fieldName, char* out, int cap)
 {
@@ -1584,6 +1176,7 @@ int RuntimeReadMessageText(void*, void* instance, const char* messageName,
     const mavlink_field_info_t* field = FindFieldInfo(info, fieldName);
     if (!field || field->type != MAVLINK_TYPE_CHAR || field->array_length == 0)
         return 0;
+    // MAVLink 字符数组可能无 NUL 结束符，拷贝后按容量截断
     const size_t n = std::min<size_t>(field->array_length, static_cast<size_t>(cap - 1));
     std::memcpy(out, _MAV_PAYLOAD(msg) + field->wire_offset, n);
     out[n] = '\0';
@@ -1593,26 +1186,44 @@ int RuntimeReadMessageText(void*, void* instance, const char* messageName,
     return 1;
 }
 
+// ----------------------------------------------------------------------------
+// 消息编码与指令发送
+// ----------------------------------------------------------------------------
+// 将浮点数值截断到指定整数区间，非有限值回退为零
+template <typename T>
+T ClampToInt(double value, double lo, double hi)
+{
+    if (!std::isfinite(value))
+        return T(0);
+    return static_cast<T>(std::clamp(value, lo, hi));
+}
+
+// 按字段线协议类型将数值钳位或转换后写入消息载荷
 void PutFieldNumber(mavlink_message_t& msg, const mavlink_field_info_t& field, double value)
 {
     char* payload = reinterpret_cast<char*>(&msg.payload64[0]);
+    // 使用可被 double 精确表示的 64 位整数边界，避免强转溢出
+    constexpr double kMinI64 = -9223372036854775808.0;
+    constexpr double kMaxI64 =  9223372036854774784.0;
+    constexpr double kMaxU64 = 18446744073709549568.0;
     switch (field.type)
     {
-    case MAVLINK_TYPE_CHAR:     _mav_put_char(payload, field.wire_offset, static_cast<char>(value)); break;
-    case MAVLINK_TYPE_UINT8_T:  _mav_put_uint8_t(payload, field.wire_offset, static_cast<uint8_t>(value)); break;
-    case MAVLINK_TYPE_INT8_T:   _mav_put_int8_t(payload, field.wire_offset, static_cast<int8_t>(value)); break;
-    case MAVLINK_TYPE_UINT16_T: _mav_put_uint16_t(payload, field.wire_offset, static_cast<uint16_t>(value)); break;
-    case MAVLINK_TYPE_INT16_T:  _mav_put_int16_t(payload, field.wire_offset, static_cast<int16_t>(value)); break;
-    case MAVLINK_TYPE_UINT32_T: _mav_put_uint32_t(payload, field.wire_offset, static_cast<uint32_t>(value)); break;
-    case MAVLINK_TYPE_INT32_T:  _mav_put_int32_t(payload, field.wire_offset, static_cast<int32_t>(value)); break;
-    case MAVLINK_TYPE_UINT64_T: _mav_put_uint64_t(payload, field.wire_offset, static_cast<uint64_t>(value)); break;
-    case MAVLINK_TYPE_INT64_T:  _mav_put_int64_t(payload, field.wire_offset, static_cast<int64_t>(value)); break;
+    case MAVLINK_TYPE_CHAR:     _mav_put_char(payload, field.wire_offset, ClampToInt<char>(value, (double)(std::numeric_limits<char>::min)(), (double)(std::numeric_limits<char>::max)())); break;
+    case MAVLINK_TYPE_UINT8_T:  _mav_put_uint8_t(payload, field.wire_offset, ClampToInt<uint8_t>(value, 0.0, (double)(std::numeric_limits<uint8_t>::max)())); break;
+    case MAVLINK_TYPE_INT8_T:   _mav_put_int8_t(payload, field.wire_offset, ClampToInt<int8_t>(value, (double)(std::numeric_limits<int8_t>::min)(), (double)(std::numeric_limits<int8_t>::max)())); break;
+    case MAVLINK_TYPE_UINT16_T: _mav_put_uint16_t(payload, field.wire_offset, ClampToInt<uint16_t>(value, 0.0, (double)(std::numeric_limits<uint16_t>::max)())); break;
+    case MAVLINK_TYPE_INT16_T:  _mav_put_int16_t(payload, field.wire_offset, ClampToInt<int16_t>(value, (double)(std::numeric_limits<int16_t>::min)(), (double)(std::numeric_limits<int16_t>::max)())); break;
+    case MAVLINK_TYPE_UINT32_T: _mav_put_uint32_t(payload, field.wire_offset, ClampToInt<uint32_t>(value, 0.0, (double)(std::numeric_limits<uint32_t>::max)())); break;
+    case MAVLINK_TYPE_INT32_T:  _mav_put_int32_t(payload, field.wire_offset, ClampToInt<int32_t>(value, (double)(std::numeric_limits<int32_t>::min)(), (double)(std::numeric_limits<int32_t>::max)())); break;
+    case MAVLINK_TYPE_UINT64_T: _mav_put_uint64_t(payload, field.wire_offset, ClampToInt<uint64_t>(value, 0.0, kMaxU64)); break;
+    case MAVLINK_TYPE_INT64_T:  _mav_put_int64_t(payload, field.wire_offset, ClampToInt<int64_t>(value, kMinI64, kMaxI64)); break;
     case MAVLINK_TYPE_FLOAT:    _mav_put_float(payload, field.wire_offset, static_cast<float>(value)); break;
     case MAVLINK_TYPE_DOUBLE:   _mav_put_double(payload, field.wire_offset, value); break;
     default: break;
     }
 }
 
+// 将通用协议字段值按标量或定长字符数组写入 MAVLink 载荷
 bool PutFieldValue(mavlink_message_t& msg, const mavlink_field_info_t& field,
     const RuiProtocolFieldValue& value)
 {
@@ -1637,6 +1248,7 @@ bool PutFieldValue(mavlink_message_t& msg, const mavlink_field_info_t& field,
              value.kind != RUI_PROTOCOL_VALUE_BYTES) || !value.data)
             return false;
         char* dest = reinterpret_cast<char*>(&msg.payload64[0]) + field.wire_offset;
+        // 先清零整段定长字符缓冲区，满足 MAVLink 零填充编码约定
         std::memset(dest, 0, field.array_length);
         const size_t n = std::min<size_t>(value.size, field.array_length);
         std::memcpy(dest, value.data, n);
@@ -1645,11 +1257,12 @@ bool PutFieldValue(mavlink_message_t& msg, const mavlink_field_info_t& field,
     return false;
 }
 
+// 组装指定 MAVLink 消息并补齐目标节点信息后序列化发送
 int RuntimeSendMessage(void*, void* instance, const char* messageName,
     const RuiProtocolFieldValue* values, uint32_t count)
 {
     if (!instance || instance != g_RuntimeInstance || !messageName ||
-        !g.connected || !g.peerValid)
+        (count > 0 && !values) || !g.connected || !g.peerValid)
         return 0;
     const mavlink_message_info_t* info = mavlink_get_message_info_by_name(messageName);
     if (!info)
@@ -1672,6 +1285,7 @@ int RuntimeSendMessage(void*, void* instance, const char* messageName,
             return 0;
         provided.insert(value.field);
     }
+    // 调用方未显式提供目标系统或组件时自动填充默认目标 ID
     auto setTarget = [&](const char* name, double target) {
         if (provided.count(name) != 0)
             return;
@@ -1682,6 +1296,7 @@ int RuntimeSendMessage(void*, void* instance, const char* messageName,
     setTarget("target_system", (double)(g.vehicleSysid ? g.vehicleSysid : 1));
     setTarget("target_component", (double)(g.vehicleCompid ? g.vehicleCompid :
         MAV_COMP_ID_AUTOPILOT1));
+    // 依据消息元数据写入长度与 CRC_EXTRA 后生成线协议报文
     mavlink_finalize_message(&msg, static_cast<uint8_t>(g.sysid),
         static_cast<uint8_t>(g.compid), entry->min_msg_len, entry->max_msg_len,
         entry->crc_extra);
@@ -1690,6 +1305,7 @@ int RuntimeSendMessage(void*, void* instance, const char* messageName,
     return SendBytes(buffer, length) ? 1 : 0;
 }
 
+// 按指令名在生成的指令字典中查找对应描述项
 const RuiProtocolCommandDesc* FindCommandDesc(const char* name)
 {
     if (!name || !*name)
@@ -1700,11 +1316,12 @@ const RuiProtocolCommandDesc* FindCommandDesc(const char* name)
     return nullptr;
 }
 
+// 校验指令与 param1 至 param7 参数并封装为 COMMAND_LONG 发送
 int RuntimeSendCommand(void*, void* instance, const char* commandName,
     const RuiProtocolFieldValue* values, uint32_t count)
 {
     if (!instance || instance != g_RuntimeInstance || !commandName ||
-        !g.connected || !g.peerValid)
+        (count > 0 && !values) || !g.connected || !g.peerValid)
         return 0;
     const RuiProtocolCommandDesc* command = FindCommandDesc(commandName);
     if (!command || command->id > 0xFFFFu)
@@ -1721,6 +1338,7 @@ int RuntimeSendCommand(void*, void* instance, const char* commandName,
     for (uint32_t i = 0; i < count; ++i)
     {
         const RuiProtocolFieldValue& value = values[i];
+        // 仅允许传递 param1 至 param7 数值参数，其余字段直接拒绝
         if (!value.field || std::strncmp(value.field, "param", 5) != 0)
             return 0;
         char* end = nullptr;
@@ -1736,11 +1354,15 @@ int RuntimeSendCommand(void*, void* instance, const char* commandName,
 
 RuiProtocolProvider g_ProtocolProvider = {};
 
-} // namespace
+}
 
+// ----------------------------------------------------------------------------
+// 插件注册与生命周期入口
+// ----------------------------------------------------------------------------
+// 初始化插件状态、注册 MAVLink 协议提供者并挂载周期轮询
 RUI_PLUGIN_SETUP("MAVLink",
     "Robot-UI",
-    "MAVLink 2 GCS/telemetry over UDP",
+    "MAVLink 2 GCS/telemetry over UDP/TCP/Serial",
     ROBOTUI_PLUGIN_HOST_VERSION)
 {
     if (const RuiHostApi* api = rui::Host())
@@ -1774,7 +1396,8 @@ RUI_PLUGIN_SETUP("MAVLink",
         RUI_LOG_INFO("MAVLink protocol dictionary: %u messages, %u commands",
             static_cast<unsigned>(kMavlinkDictionaryMessageCount),
             static_cast<unsigned>(kMavlinkDictionaryCommandCount));
-        api->tick_add(&Tick, nullptr, 0.0f);
+        if (api->tick_add)
+            api->tick_add(&Tick, nullptr, 0.0f);
         RUI_LOG_INFO("MAVLink plugin initialized (common dialect)");
     }
     else
@@ -1783,9 +1406,13 @@ RUI_PLUGIN_SETUP("MAVLink",
     }
 }
 
+// 关闭套接字、释放运行时实例并清理 Winsock 网络环境
 RUI_PLUGIN_SHUTDOWN_BEGIN()
 {
+    // 须先关闭套接字并销毁运行时对象，再调用 WSACleanup 释放网络库
     CloseSocket(false);
+    delete g_RuntimeInstance;
+    g_RuntimeInstance = nullptr;
     if (g.wsaStarted)
     {
         WSACleanup();
